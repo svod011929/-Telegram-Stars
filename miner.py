@@ -75,9 +75,10 @@ if not hasattr(aiosqlite.Connection, "execute_fetchall"):
 
 
 load_dotenv()
+import antifraud as af
 from guard import Guard, ALLOWED
 
-APP_VERSION = "4.2-auto"
+APP_VERSION = "5.0"
 TGRASS_DEFAULT_URL = "https://tgrass.space/offers"
 TGRASS_RESET_DEFAULT_URL = "https://tgrass.space/reset_offers"
 BOTOHUB_OP_DEFAULT_URL = "https://botohub.me/get-tasks"
@@ -290,7 +291,7 @@ ENV_DEFAULTS: dict[str, str] = {
     "log_retention_days": os.getenv("LOG_RETENTION_DAYS", "14"),
     "op_session_retention_days": os.getenv("OP_SESSION_RETENTION_DAYS", "7"),
     "action_log_retention_days": os.getenv("ACTION_LOG_RETENTION_DAYS", "30"),
-    "delete_webhook_on_startup": os.getenv("DELETE_WEBHOOK_ON_STARTUP", "1"),
+    "delete_webhook_on_startup": os.getenv("DELETE_WEBHOOK_ON_STARTUP", "0"),
     "drop_pending_updates_on_startup": os.getenv(
         "DROP_PENDING_UPDATES_ON_STARTUP", "0"
     ),
@@ -3111,7 +3112,7 @@ async def count_all_referrals(user_id: int) -> int:
             WHERE referrer_id = ?
               AND op_completed = 1
               AND is_banned = 0
-              AND telegram_id IN (SELECT uid FROM gate WHERE paid>unixepoch() AND until_ts>unixepoch())
+              AND telegram_id IN (SELECT uid FROM af_valid)
               {valid_clause}
             """,
             tuple(params),
@@ -3301,6 +3302,8 @@ async def confirmed_window(db, row):
     return bool(
         g
         and g["phone"]
+        and g["reason"] == "ok"
+        and not await af.hard_stop(db, row["telegram_id"], now_ts())
         and g["region"] in ALLOWED
         and 0 < g["paid"] == row["op_valid_until"] <= g["until_ts"]
         and g["paid"] > row["last_balance_update"]
@@ -4065,7 +4068,7 @@ async def user_mining_country_check(
 
 async def referral_country_bonus_clause():
     return (
-        " AND telegram_id IN (SELECT uid FROM gate WHERE paid>unixepoch() AND until_ts>unixepoch() AND phone IS NOT NULL)",
+        " AND telegram_id IN (SELECT uid FROM af_valid)",
         (),
     )
 
@@ -4093,7 +4096,7 @@ async def referral_geo_report(user_id: int) -> dict[str, Any]:
             WHERE referrer_id = ?
               AND op_completed = 1
               AND is_banned = 0
-              AND telegram_id IN (SELECT uid FROM gate WHERE paid>unixepoch() AND until_ts>unixepoch())
+              AND telegram_id IN (SELECT uid FROM af_valid)
               {valid_clause}
             GROUP BY country_code
             """,
@@ -5393,6 +5396,7 @@ async def gate_update(handler, event, data):
             not cb
             and (
                 (event.text or "").split("@")[0] == "/admin"
+                or (event.text or "").startswith("/af ")
                 or str(data.get("raw_state", "")).startswith("AdminStates:")
             )
         )
@@ -5401,7 +5405,14 @@ async def gate_update(handler, event, data):
     async with GUARD.locks[uid % 256]:
         if await user_is_banned(uid):
             return await msg.answer("Доступ ограничен.")
-        row = await GUARD.state(uid)
+        async with await DB.connect() as c:
+            if await af.hard_stop(c, uid, now_ts()):
+                if cb:
+                    await event.answer()
+                return await msg.answer(
+                    "Доступ ограничен. Обратитесь к администратору."
+                )
+            row = await GUARD.state(uid, c)
         if not row or row["until_ts"] <= now_ts():
             if cb:
                 await event.answer()
@@ -5574,7 +5585,7 @@ async def session_ttl(p):
     return 1800
 
 
-async def request_tasks(p, u, mode, boost, links=None):
+async def raw_request_tasks(p, u, mode, boost, links=None):
     if p == "piarflow":
         if links:
             return await PIARFLOW.check_sponsors(u.id, links, mode=mode)
@@ -5592,6 +5603,44 @@ async def request_tasks(p, u, mode, boost, links=None):
             await TGRASS.reset_offers(u.id)
         return await TGRASS.get_offers(u, mode=mode)
     raise ValueError("provider")
+
+
+async def request_tasks(p, u, mode, boost, links=None):
+    outcome = ""
+    try:
+        result = await raw_request_tasks(p, u, mode, boost, links)
+        records = [
+            item
+            for field in ("sponsors", "offers", "tasks")
+            for item in (result.get(field) or [])
+            if isinstance(item, dict)
+        ]
+        if any(flagged(x) for x in [result, *records]):
+            outcome = "ограничение"
+        elif any(
+            x.get("status") == "not_counted"
+            or x.get("counted") is False
+            or x.get("paid") is False
+            for x in [result, *records]
+        ):
+            outcome = "не оплачено"
+        elif not clean(result):
+            outcome = "пропуск или отказ"
+        elif (
+            not links
+            and result.get("status") != "register"
+            and not issued(p, result, boost)
+        ):
+            outcome = "нет заданий"
+        return result
+    except Exception:
+        outcome = "ошибка запроса"
+        raise
+    finally:
+        if outcome:
+            async with await DB.connect() as c:
+                await af.log(c, u.id, "api", p + " · " + outcome)
+                await c.commit()
 
 
 async def block_flag(uid):
@@ -6148,7 +6197,7 @@ async def get_top_referrals(period: str, limit: int = 10) -> list[dict[str, Any]
             LEFT JOIN users r
                 ON r.referrer_id = u.telegram_id
                AND r.op_completed = 1
-               AND r.telegram_id IN (SELECT uid FROM gate WHERE paid>unixepoch() AND until_ts>unixepoch())
+               AND r.telegram_id IN (SELECT uid FROM af_valid)
                AND r.is_banned = 0
                {condition}
             WHERE u.is_banned = 0
@@ -7167,44 +7216,102 @@ async def antifraud_quick_counts() -> dict[str, int]:
     )
 
 
-async def antifraud_text() -> str:
-    async with await DB.connect() as c:
-        summary = await c.execute_fetchone("""SELECT count(*) n,
-            sum(reason='review') suspicious, sum(reason='geo') geo,
-            sum(until_ts>unixepoch() AND phone IS NOT NULL) passed,
-            sum(paid>unixepoch()) paid FROM gate""")
-        recent = await c.execute_fetchall(
-            "SELECT uid,reason FROM gate WHERE reason IN ('geo','review') ORDER BY last_ts DESC LIMIT 10"
-        )
-    return "\n".join(
-        [
-            "<b>Антифрод · Mini App</b>",
-            "Регион IP и номера · " + ", ".join(sorted(ALLOWED)),
-            f"Начали проверку · {summary['n']}",
-            f"Прошли обе проверки · {summary['passed'] or 0}",
-            f"Нет доступа по региону · {summary['geo'] or 0}",
-            f"Повторы и лимиты · {summary['suspicious'] or 0}",
-            f"Активный доступ · {summary['paid'] or 0}",
-            "Подтверждение заданий · автоматически",
-            "",
-            "Последние отказы",
-            *[f"<code>{r['uid']}</code> · {r['reason']}" for r in recent],
-        ]
-    )
+async def antifraud_text():
+    return await af.stats(DB, "home")
 
 
-async def antifraud_keyboard() -> InlineKeyboardMarkup:
+def af_button(label, action):
+    return InlineKeyboardButton(text=label, callback_data="admin:af:" + action)
+
+
+async def antifraud_keyboard():
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Пересчитать", callback_data="admin:antifraud")],
-            [
-                InlineKeyboardButton(
-                    text="Настройки антифрода", callback_data="admin:settings:antifraud"
-                )
-            ],
+            [af_button("Сводка", "home"), af_button("Журнал", "events")],
+            [af_button("Связи", "links"), af_button("Списки", "lists")],
+            [af_button(af.LABELS[key], key) for key in af.LEVELS],
             [InlineKeyboardButton(text="◁ Админ-панель", callback_data="admin:home")],
         ]
     )
+
+
+async def af_card(uid):
+    async with await DB.connect() as c:
+        rule = await c.execute_fetchone("SELECT kind FROM af_list WHERE uid=?", (uid,))
+        rows = await c.execute_fetchall(
+            "SELECT * FROM af_events WHERE uid=? ORDER BY rowid DESC LIMIT 6", (uid,)
+        )
+        stop = await af.hard_stop(c, uid, now_ts())
+        links = await c.execute_fetchall(
+            "SELECT DISTINCT CASE WHEN uid=? THEN peer ELSE uid END peer FROM af_network WHERE uid=? OR peer=? LIMIT 10",
+            (uid, uid, uid),
+        )
+    text = [
+        f"<b>Антифрод · {uid}</b>",
+        af.LABELS[rule["kind"]] if rule else "Обычные правила",
+        "Ограничение · " + (stop or "нет жёсткого запрета"),
+        "Связи · " + (", ".join(str(x["peer"]) for x in links) or "нет"),
+        "",
+    ]
+    text.extend(f"{x['event']} · {x['score']} · {h(x['detail'])}" for x in rows)
+    text.append(
+        "\nСброс снимает локальное ограничение и завершает доступ. Пользователь проходит вход заново. Белый список позволяет пройти локальный порог риска."
+    )
+    return "\n".join(text), InlineKeyboardMarkup(
+        inline_keyboard=[
+            [af_button(af.LABELS[x], f"{x}:{uid}") for x in ("allow", "deny")],
+            [
+                af_button("Убрать из списка", f"clear:{uid}"),
+                af_button("Сбросить", f"reset:{uid}"),
+            ],
+            [af_button("◁ Антифрод", "home")],
+        ]
+    )
+
+
+@router.message(Command("af"))
+async def af_command(message: Message):
+    if not await is_admin(message.from_user.id):
+        return
+    match = re.fullmatch(r"/af(?:@\w+)?\s+([1-9][0-9]{0,15})", message.text.strip())
+    if not match or int(match[1]) >= 2**53:
+        return await message.answer("Пример команды /af 123456789")
+    text, keyboard = await af_card(int(match[1]))
+    await message.answer(text, reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith("admin:af:"))
+async def af_panel(callback: CallbackQuery):
+    actor = callback.from_user.id
+    if not await is_admin(actor):
+        return
+    parts = callback.data.split(":")
+    action = parts[2]
+    if action in af.LEVELS:
+        await af.change(DB, actor, action, 0)
+        action = "home"
+    if action in {"home", "links", "events", "lists"}:
+        text, keyboard = await af.stats(DB, action), await antifraud_keyboard()
+    elif (
+        action in {"card", "allow", "deny", "clear", "reset"}
+        and len(parts) == 4
+        and parts[3].isdigit()
+        and 0 < int(parts[3]) < 2**53
+    ):
+        uid = int(parts[3])
+        if action != "card":
+            async with GUARD.locks[uid % 256]:
+                await af.change(DB, actor, action, uid)
+        text, keyboard = await af_card(uid)
+    else:
+        return await callback.answer("Неизвестная команда")
+    await callback.answer()
+    if callback.message.html_text != text or callback.message.reply_markup != keyboard:
+        try:
+            await callback.message.edit_text(text, reply_markup=keyboard)
+        except TelegramAPIError as e:
+            if "message is not modified" not in str(e):
+                raise
 
 
 @router.callback_query(F.data == "admin:antifraud")
@@ -7385,7 +7492,7 @@ async def _economy_forecast_uncached() -> dict[str, Any]:
                 ON r.referrer_id = u.telegram_id
                AND r.is_banned = 0
                AND r.op_completed = 1
-               AND r.telegram_id IN (SELECT uid FROM gate WHERE paid>unixepoch() AND until_ts>unixepoch())
+               AND r.telegram_id IN (SELECT uid FROM af_valid)
                AND r.last_seen >= ?
                {country_ref_clause}
                {valid_ref_clause}
@@ -8487,6 +8594,7 @@ def admin_user_keyboard(
     freeze_action = "unfreeze" if frozen else "freeze"
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [af_button("Антифрод", f"card:{user_id}")],
             [
                 InlineKeyboardButton(
                     text=ban_text,

@@ -1,3 +1,5 @@
+import antifraud as af
+import secrets
 import asyncio
 import hmac
 import ipaddress
@@ -76,7 +78,7 @@ class Guard:
         if not ALLOWED or len(self.key) < 32:
             raise RuntimeError("Проверьте GEO_ALLOW и GUARD_KEY")
         async with await self.db.connect() as c:
-            await c.executescript(SCHEMA)
+            await c.executescript(SCHEMA + af.SQL)
             await c.execute("DELETE FROM signals WHERE seen<?", (now() - 2592000,))
             await c.execute("DELETE FROM launches WHERE ts<?", (now() - 3600,))
             codes = ",".join("?" for _ in ALLOWED)
@@ -103,6 +105,8 @@ class Guard:
         )
         return bool(
             row
+            and row["reason"] == "ok"
+            and not await af.hard_stop(c, uid, now())
             and not row["is_banned"]
             and row["phone"]
             and row["region"] in ALLOWED
@@ -118,56 +122,85 @@ class Guard:
             )
             await c.commit()
 
-    async def record(self, uid, sig, region, marks, ip, fp):
+    async def record(self, uid, sig, region, marks, ip, fp, *, request=None):
         t = now()
+        signals = [
+            ("ip", self.tag("ip", ip)),
+            ("pair", self.tag("pair", ip + ":" + fp)),
+            ("fp", self.tag("fp", fp)),
+        ]
+        signals.extend(("device", self.tag("device", v)) for v in sorted(set(marks)))
+        binding = self.tag(
+            "binding",
+            json.dumps(
+                [uid, sig, region, signals, bool(getattr(self, "secret", None))]
+            ),
+        )
         async with await self.db.connect() as c:
             await c.execute("BEGIN IMMEDIATE")
             row = await self.state(uid, c)
             if not row or row["until_ts"] > t:
                 return "Откройте /start в боте."
-            cur = await c.execute(
-                "INSERT OR IGNORE INTO launches VALUES(?,?)", (sig, t)
-            )
-            if not cur.rowcount:
+            if await c.execute_fetchone("SELECT 1 FROM launches WHERE sig=?", (sig,)):
                 return "Откройте проверку заново."
-            if t % 20 == 0:
-                await c.execute("DELETE FROM launches WHERE ts<?", (t - 600,))
-                await c.execute("DELETE FROM signals WHERE seen<?", (t - 2592000,))
-            reason = "ok" if region in ALLOWED else "geo"
-            for kind, value, window, limit in [
-                ("ip", ip, 3600, 5),
-                ("pair", ip + ":" + fp, 86400, 1),
-                *(("device", v, 2592000, 1) for v in set(marks)),
-            ]:
-                tag = self.tag(kind, value)
-                n = await c.execute_fetchone(
-                    """SELECT count(*) n FROM signals
-                    WHERE kind=? AND tag=? AND uid<>? AND seen>?""",
-                    (kind, tag, uid, t - window),
-                )
-                if n["n"] >= limit:
-                    reason = "review"
-                    break
-            fraud = await c.execute_fetchone(
-                "SELECT metrics_json FROM fraud_scores WHERE user_id=? AND updated_at>?",
-                (uid, t - 86400),
-            )
-            if fraud and json.loads(fraud["metrics_json"]).get("is_fake") is True:
-                reason = "review"
-            if await c.execute_fetchone(
-                "SELECT 1 FROM provider_flags WHERE uid=? AND expires>?", (uid, t)
-            ):
-                reason = "review"
-            if reason == "ok":
-                for kind, value in [
-                    ("ip", ip),
-                    ("pair", ip + ":" + fp),
-                    *(("device", v) for v in set(marks)),
+            if secrets.randbelow(32) == 0:
+                for table, column, ttl in [
+                    ("signals", "seen", 2592000),
+                    ("launches", "ts", 600),
+                    ("af_pending", "expires", 0),
+                    ("af_events", "stamp", 2592000),
+                    ("af_network", "stamp", 2592000),
                 ]:
-                    await c.execute(
-                        "INSERT OR REPLACE INTO signals VALUES(?,?,?,?)",
-                        (kind, self.tag(kind, value), uid, t),
-                    )
+                    await c.execute(f"DELETE FROM {table} WHERE {column}<?", (t - ttl,))
+            stop = await af.hard_stop(c, uid, t)
+            if region not in ALLOWED:
+                stop = "регион"
+            behavior = (request or {}).get(
+                "behavior", {"touch": True, "elapsed": 1000} if request is None else {}
+            )
+            score, rounds, detail = await af.assess(c, row, t, signals, behavior)
+            if request is not None and request.get("nonce"):
+                nonce = request["nonce"]
+                pending = await c.execute_fetchone(
+                    "SELECT * FROM af_pending WHERE uid=? AND nonce=? AND binding=? AND expires>?",
+                    (uid, nonce, binding, t),
+                )
+                if not pending:
+                    return "Сессия истекла. Откройте проверку заново."
+                await c.execute("DELETE FROM af_pending WHERE uid=?", (uid,))
+                if pending["answer"] and not hmac.compare_digest(
+                    self.tag("answer", nonce + str(request.get("answer", ""))),
+                    pending["answer"],
+                ):
+                    await af.log(c, uid, "wrong", "неверный код", pending["score"])
+                    await c.execute("INSERT INTO launches VALUES(?,?)", (sig, t))
+                    await c.commit()
+                    return "Неверный код. Откройте проверку заново."
+                if rounds < 3:
+                    rounds = max(pending["rounds"] - 1, 0)
+                    score, detail = pending["score"], pending["detail"]
+            elif request is not None:
+                count = await c.execute_fetchone(
+                    "SELECT count(*) n FROM af_events WHERE uid=? AND event='challenge' AND stamp>?",
+                    (uid, t - 600),
+                )
+                if count["n"] >= 6:
+                    stop = "лимит попыток"
+                if not stop and rounds < 3:
+                    await af.log(c, uid, "challenge", detail, score)
+                    return await self.issue(c, uid, binding, rounds, score, detail, t)
+            if not stop and 0 < rounds < 3 and request is not None:
+                return await self.issue(c, uid, binding, rounds, score, detail, t)
+            await c.execute("INSERT INTO launches VALUES(?,?)", (sig, t))
+            reason = "geo" if stop == "регион" else "review" if stop or rounds else "ok"
+            if reason == "ok":
+                await c.executemany(
+                    "INSERT OR REPLACE INTO signals VALUES(?,?,?,?)",
+                    [(k, v, uid, t) for k, v in signals],
+                )
+            await af.log(
+                c, uid, "pass" if reason == "ok" else "deny", stop or detail, score
+            )
             await c.execute(
                 """UPDATE gate SET region=?,until_ts=?,last_ts=?,hits=hits+1,
                 reason=?,paid=0,phone=NULL WHERE uid=?""",
@@ -178,11 +211,32 @@ class Guard:
                 (uid,),
             )
             await c.commit()
+            if stop == "лимит попыток":
+                return "Слишком много попыток. Попробуйте через 10 минут."
             return {
                 "ok": "Готово. Вернитесь в бот и нажмите «Продолжить».",
                 "geo": "В этом регионе задания недоступны. Проверьте подключение.",
                 "review": "Проверка не пройдена. Обратитесь к администратору.",
             }[reason]
+
+    async def issue(self, c, uid, binding, rounds, score, detail, t):
+        nonce = secrets.token_urlsafe(24)
+        answer, image = af.puzzle() if rounds else ("", "")
+        await c.execute(
+            "INSERT OR REPLACE INTO af_pending VALUES(?,?,?,?,?,?,?,?)",
+            (
+                uid,
+                nonce,
+                binding,
+                t + 120,
+                self.tag("answer", nonce + answer) if answer else "",
+                rounds,
+                score,
+                detail,
+            ),
+        )
+        await c.commit()
+        return dict(nonce=nonce, image=image, rounds=rounds)
 
     async def contact(self, uid, contact):
         if not contact or contact.user_id != uid:
@@ -206,12 +260,17 @@ class Guard:
                 or row["until_ts"] <= now()
                 or region not in ALLOWED
                 or row["region"] != region
+                or await af.hard_stop(c, uid, now())
             ):
+                await af.log(c, uid, "contact", "регион или ограничение")
+                await c.commit()
                 return False
             if await c.execute_fetchone(
                 "SELECT 1 FROM signals WHERE kind='phone' AND tag=? AND uid<>? AND seen>?",
                 (tag, uid, now() - 2592000),
             ):
+                await af.log(c, uid, "contact", "повтор номера", 100)
+                await c.commit()
                 return False
             await c.execute(
                 "INSERT OR REPLACE INTO signals VALUES('phone',?,?,?)",
@@ -238,7 +297,7 @@ class Guard:
             headers={
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
-                "Content-Security-Policy": "default-src 'none'; script-src 'self' https://telegram.org https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'unsafe-inline'; connect-src 'self' https://challenges.cloudflare.com; base-uri 'none'",
+                "Content-Security-Policy": self.csp,
             },
         )
 
@@ -262,30 +321,41 @@ class Guard:
                 or not re.fullmatch("[a-f0-9]{64}", fp)
             ):
                 raise ValueError
-            async with self.http.post(
-                "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-                data={
-                    "secret": self.secret,
-                    "response": data["proof"],
-                    "remoteip": str(ip),
-                },
-            ) as r:
-                check = await r.json()
-                if (
-                    r.status != 200
-                    or check.get("success") is not True
-                    or check.get("hostname") != urlsplit(self.url).hostname
-                    or check.get("action") != "miner"
-                ):
-                    raise ValueError
+            if (
+                not isinstance(data.get("behavior", {}), dict)
+                or not isinstance(data.get("nonce", ""), str)
+                or not isinstance(data.get("answer", ""), str)
+            ):
+                raise ValueError
+            if self.secret and not data.get("nonce"):
+                async with self.http.post(
+                    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+                    data={
+                        "secret": self.secret,
+                        "response": data["proof"],
+                        "remoteip": str(ip),
+                    },
+                ) as r:
+                    check = await r.json()
+                    if (
+                        r.status != 200
+                        or check.get("success") is not True
+                        or check.get("hostname") != urlsplit(self.url).hostname
+                        or check.get("action") != "miner"
+                    ):
+                        raise ValueError
             region = self.geo.country(str(ip)).country.iso_code
             network = (
                 str(ip)
                 if ip.version == 4
                 else str(ipaddress.ip_network(f"{ip}/64", strict=False))
             )
-            return web.Response(
-                text=await self.record(uid, sig, region, marks, network, fp)
+            result = await self.record(
+                uid, sig, region, marks, network, fp, request=data
+            )
+            return web.json_response(
+                result if isinstance(result, dict) else {"message": result},
+                headers={"Cache-Control": "no-store"},
             )
         except (
             ValueError,
@@ -303,18 +373,32 @@ class Guard:
 
     async def start(self):
         await self.init()
-        site = os.environ["TURNSTILE_SITE_KEY"]
-        self.secret = os.environ["TURNSTILE_SECRET"]
-        if (
-            not self.secret
-            or not re.fullmatch(r"[\w-]+", site)
-            or not re.fullmatch(r"https://[a-z0-9.-]+", self.url)
+        site = os.getenv("TURNSTILE_SITE_KEY", "")
+        self.secret = (
+            os.getenv("TURNSTILE_SECRET", "")
+            if os.getenv("USE_TURNSTILE", "0") == "1"
+            else ""
+        )
+        if os.getenv("USE_TURNSTILE", "0") == "1" and (
+            not self.secret or not re.fullmatch(r"[\w-]+", site)
         ):
-            raise RuntimeError("Проверьте GUARD_URL и Turnstile")
+            raise RuntimeError("Укажите оба ключа Turnstile")
+        if not re.fullmatch(r"https://[a-z0-9.-]+", self.url):
+            raise RuntimeError("GUARD_URL")
+        cf = " https://challenges.cloudflare.com" if self.secret else ""
+        self.csp = f"default-src 'none'; script-src 'self' https://telegram.org{cf}; img-src data:; frame-src 'self'{cf}; style-src 'unsafe-inline'; connect-src 'self'{cf}; base-uri 'none'"
         self.geo = geoip2.database.Reader(os.environ["GEO_DB"])
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
         root = Path(__file__).parent
-        self.html = (root / "index.html").read_text().replace("SITE_KEY", site)
+        self.html = (root / "index.html").read_text()
+        if self.secret:
+            self.html = self.html.replace(
+                "<!--captcha-->",
+                f'<div class="cf-turnstile" data-sitekey="{site}" data-action="miner" data-callback="readyProof" data-expired-callback="expiredProof"></div>',
+            ).replace(
+                "</html>",
+                '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></html>',
+            )
         app = web.Application(client_max_size=16384)
 
         async def script(req):

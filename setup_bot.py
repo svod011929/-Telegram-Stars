@@ -60,6 +60,17 @@ def domain(raw):
     return name
 
 
+def available_port():
+    for port in range(18091, 18191):
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("Не найден свободный порт 18091–18190")
+
+
 def collect():
     print("\n  1/5   Telegram · токен из @BotFather, ввод скрыт")
     while True:
@@ -70,11 +81,25 @@ def collect():
                 break
         except RuntimeError as err:
             print(" ", err)
-    print("  Подключён @" + me["username"])
+    print("  Бот для Майнера · @" + me["username"])
+    if telegram(token, "getWebhookInfo").get("url"):
+        raise RuntimeError(
+            "У бота есть действующий webhook. Используйте отдельного бота. Webhook не изменён."
+        )
+    if (
+        ask("Подтвердите, что это отдельный токен для Майнера (1 да, 0 выход)", "[01]")
+        != "1"
+    ):
+        raise RuntimeError("Остановлено до изменения Telegram.")
     print("\n  2/5   Адрес Mini App · отдельное доменное имя, DNS без CDN")
     while True:
         try:
-            host = domain(input("  Домен, например verify.example.org › ").strip())
+            host = domain(
+                input("  Домен [mine.bnbb.tech] › ").strip() or "mine.bnbb.tech"
+            )
+            if host in ("bnbb.tech", "www.bnbb.tech"):
+                print("  Основной сайт защищён. Используйте отдельный поддомен.")
+                continue
             ips = sorted(
                 {
                     x[4][0]
@@ -116,12 +141,7 @@ def collect():
             ask("Резерв", "[0" + "".join(choices) + "]", default=next(iter(choices))),
             "",
         )
-    print("\n  5/5   Защита · создайте виджет Turnstile в режиме Managed для " + host)
-    print("  https://dash.cloudflare.com/?to=/:account/turnstile")
-    site = ask("Публичный Site Key", r"[A-Za-z0-9_-]{10,128}")
-    secret = ask("Закрытый Secret Key", r"[A-Za-z0-9_-]{10,256}", secret=True)
-    if site == secret or re.fullmatch("[123]x0+[A-Z]{2}", site):
-        raise RuntimeError("Укажите разные рабочие ключи Turnstile.")
+    print("\n  5/5   Встроенная проверка · внешние ключи не требуются")
     while True:
         codes = ask(
             "Страны через запятую",
@@ -138,12 +158,12 @@ def collect():
         ACME_EMAIL=email,
         GUARD_URL="https://" + host,
         GUARD_KEY=secrets.token_hex(32),
-        GUARD_PORT="8091",
+        GUARD_PORT=str(available_port()),
         GEO_DB="/var/lib/star-miner-geo/country.mmdb",
         GEO_ALLOW=codes,
         DATABASE_PATH="/var/lib/star-miner/star_miner.sqlite3",
-        TURNSTILE_SITE_KEY=site,
-        TURNSTILE_SECRET=secret,
+        USE_TURNSTILE="0",
+        DELETE_WEBHOOK_ON_STARTUP="0",
         PAYOUT_CHANNEL_REQUIRED="0",
         OP_PROVIDER=primary,
         OP_FALLBACK_PROVIDER=backup,
@@ -204,6 +224,18 @@ def main():
         configure_menu(values)
     elif sys.argv[1] == "host":
         print(domain(values["GUARD_URL"]))
+    elif sys.argv[1] == "port":
+        port = int(values["GUARD_PORT"])
+        if not 18091 <= port <= 18190:
+            raise RuntimeError("Недопустимый порт")
+        print(port)
+    elif sys.argv[1] == "check":
+        if domain(values["GUARD_URL"]) in ("bnbb.tech", "www.bnbb.tech"):
+            raise RuntimeError("Основной сайт защищён")
+        if telegram(values["BOT_TOKEN"], "getMe")["username"] != values[
+            "BOT_USERNAME"
+        ] or telegram(values["BOT_TOKEN"], "getWebhookInfo").get("url"):
+            raise RuntimeError("Проверьте токен и webhook")
     elif sys.argv[1] == "email":
         print(values["ACME_EMAIL"])
     elif sys.argv[1] == "username":

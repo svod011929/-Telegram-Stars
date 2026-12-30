@@ -28,14 +28,14 @@ class WizardTest(unittest.TestCase):
 
     def test_provision(self):
         answers = [
-            "verify.example.org",
+            "1",
+            "",
             "100000001, 100000002",
             "admin@example.org",
             "2",
             "1",
             "1",
             "3",
-            "public_key_123",
             "",
         ]
         keys = [
@@ -43,7 +43,6 @@ class WizardTest(unittest.TestCase):
             "test_tgrass",
             "test_piarflow",
             "test_botohub",
-            "test_turnstile",
         ]
         with (
             tempfile.TemporaryDirectory() as d,
@@ -73,10 +72,30 @@ class WizardTest(unittest.TestCase):
             setup.configure_menu(values)
             self.assertEqual(
                 [x.args[1] for x in tg.call_args_list],
-                ["getMe", "setChatMenuButton", "setMyCommands"],
+                ["getMe", "getWebhookInfo", "setChatMenuButton", "setMyCommands"],
             )
             self.assertEqual(
-                tg.call_args_list[1].kwargs["menu_button"]["web_app"]["url"],
-                "https://verify.example.org/",
+                tg.call_args_list[2].kwargs["menu_button"]["web_app"]["url"],
+                "https://mine.bnbb.tech/",
             )
             self.assertFalse(any(k in out.getvalue() for k in keys))
+
+    def test_virtual_hosts(self):
+        import preflight
+
+        config = "# configuration file /etc/nginx/sites-enabled/live:\nserver { listen 443 ssl; server_name bnbb.tech www.bnbb.tech; }"
+        preflight.check_config(config, "mine.bnbb.tech", "/miner.conf")
+        with self.assertRaises(RuntimeError):
+            preflight.check_config(
+                config.replace("www.", "mine."), "mine.bnbb.tech", "/miner.conf"
+            )
+
+    def test_port(self):
+        import socket
+
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", 18091))
+            except OSError:
+                pass
+            self.assertNotEqual(setup.available_port(), 18091)

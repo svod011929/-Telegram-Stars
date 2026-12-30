@@ -273,6 +273,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict(
                 os.environ,
+                USE_TURNSTILE="0",
                 TURNSTILE_SITE_KEY="test",
                 TURNSTILE_SECRET="test",
                 GEO_DB="test",
@@ -299,7 +300,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                             marks=["a" * 32],
                             fp="b" * 64,
                             auth=signed(now()),
-                            proof="123",
+                            behavior={"touch": True, "elapsed": 500},
                         )
                         self.assertEqual(
                             (await client.post(url + "/verify", json=data)).status, 403
@@ -309,7 +310,22 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                             json=data,
                             headers={"Origin": m.GUARD.url, "X-Real-IP": "8.8.8.8"},
                         )
-                        self.assertIn("Готово", await r.text())
+                        challenge = await r.json()
+                        self.assertFalse(challenge["image"])
+                        data["nonce"] = challenge["nonce"]
+                        headers = {"Origin": m.GUARD.url, "X-Real-IP": "8.8.8.8"}
+                        response = await client.post(
+                            url + "/verify", json=data, headers=headers
+                        )
+                        self.assertIn("Готово", (await response.json())["message"])
+                        post.assert_not_called()
+                        self.assertNotIn(
+                            "cloudflare", (await (await client.get(url)).text()).lower()
+                        )
+                        response = await client.post(
+                            url + "/verify", json=data, headers=headers
+                        )
+                        self.assertNotIn("Готово", (await response.json())["message"])
             finally:
                 await m.GUARD.stop()
 
@@ -437,3 +453,69 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await m.migrate_reviews()
         self.assertFalse(await m.GUARD.eligible(11))
         self.assertTrue(await m.grant(session, self.result))
+
+    async def test_puzzle(self):
+        await m.GUARD.remember(11, None)
+        params = (11, "signed", "RU", ["device"], "ip", "fingerprint")
+        with patch.object(m.af, "puzzle", return_value=("12345", "image")):
+            step = await m.GUARD.record(
+                *params,
+                request={"behavior": {"auto": True, "touch": True, "elapsed": 499}},
+            )
+            self.assertEqual(step["rounds"], 2)
+            nonce = step["nonce"]
+            answer = dict(nonce=nonce, answer="12345")
+            self.assertIn(
+                "истекла", await m.GUARD.record(*params[:-1], "changed", request=answer)
+            )
+            second = await m.GUARD.record(*params, request=answer)
+            self.assertEqual(second["rounds"], 1)
+            self.assertIn("истекла", await m.GUARD.record(*params, request=answer))
+            self.assertIn(
+                "Готово",
+                await m.GUARD.record(
+                    *params, request=dict(nonce=second["nonce"], answer="12345")
+                ),
+            )
+
+    async def test_wrong_code(self):
+        await m.GUARD.remember(11, None)
+        params = (11, "signed", "RU", ["device"], "ip", "fp")
+        step = await m.GUARD.record(*params, request={})
+        self.assertTrue(step["image"].startswith("data:image/png"))
+        self.assertEqual(step["rounds"], 1)
+        self.assertIn(
+            "Неверный",
+            await m.GUARD.record(
+                *params, request=dict(nonce=step["nonce"], answer="11111")
+            ),
+        )
+        self.assertIn("заново", await m.GUARD.record(*params, request={}))
+        self.assertEqual((await m.GUARD.state(11))["until_ts"], 0)
+
+    async def test_lists(self):
+        self.assertTrue(await m.grant(await self.prepare(), self.result))
+        await m.af.change(m.DB, 100, "deny", 11)
+        self.assertFalse(await m.GUARD.eligible(11, paid=False))
+        self.assertFalse((await m.withdrawal_geo_policy_check(11))[0])
+        self.assertIn("Чёрный", await m.af.stats(m.DB, "lists"))
+        await m.af.change(m.DB, 100, "reset", 11)
+        self.assertFalse(await m.GUARD.eligible(11))
+        await m.af.change(m.DB, 100, "allow", 11)
+        self.assertIn(
+            "регион", await m.GUARD.record(11, "other", "EG", ["dev"], "ip", "fp")
+        )
+        await m.block_flag(11)
+        self.assertIn(
+            "не пройдена", await m.GUARD.record(11, "new", "RU", ["dev"], "ip", "fp")
+        )
+        self.assertIn("партнёр", (await m.af_card(11))[0])
+
+    async def test_linked(self):
+        await self.enter()
+        await m.GUARD.remember(12, 11)
+        await m.GUARD.record(12, "sig2", "RU", ["mark"], "ip", "fp", request={})
+        self.assertIn("12 ↔ 11", await m.af.stats(m.DB, "links"))
+        self.assertIn("метка устройства", await m.af.stats(m.DB, "events"))
+        await m.af.change(m.DB, 100, "strict", 0)
+        self.assertIn("Строгий", await m.antifraud_text())
