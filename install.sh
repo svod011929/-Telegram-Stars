@@ -41,6 +41,44 @@ apply_nginx() {
     systemctl reload nginx
 }
 
+install_packages() {
+    local opts=(-o DPkg::Lock::Timeout=90 -o Acquire::Retries=2
+                -o Acquire::http::Timeout=25 -o Acquire::https::Timeout=25)
+    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+    apt-get "${opts[@]}" "$@" </dev/null
+}
+
+download_miner() {
+    local repo=svod011929/-Telegram-Stars file
+    local files=(miner.py guard.py antifraud.py providers.py setup_bot.py preflight.py
+                 update_geo.py requirements.txt index.html app.js deploy/http.conf deploy/https.conf
+                 deploy/star-miner.service deploy/star-miner-geo.service deploy/star-miner-geo.timer
+                 README.md OPERATIONS.md test_setup.py test_miner.py)
+    step 'Загрузка Майнера с GitHub · до 45 секунд'
+    mkdir -p "$work/source/deploy"
+    if curl --proto '=https' -fSL --progress-bar --connect-timeout 10 --max-time 45 \
+        "https://codeload.github.com/$repo/tar.gz/refs/heads/main" -o "$work/main.tgz" &&
+        tar -xzf "$work/main.tgz" --strip-components=1 --no-same-owner -C "$work/source"; then
+        printf 'Архив распакован.\n'
+    else
+        step 'Архив недоступен · скачиваю файлы через raw.githubusercontent.com'
+        mkdir -p "$work/raw/deploy"
+        for file in "${files[@]}"; do
+            printf '  → %s\n' "$file"
+            curl --proto '=https' -fsSL --connect-timeout 8 --max-time 30 --retry 1 \
+                "https://raw.githubusercontent.com/$repo/main/$file" -o "$work/raw/$file" ||
+                fail "Не удалось получить $file. Проверьте доступ к raw.githubusercontent.com."
+        done
+        mv "$work/source" "$work/incomplete"
+        mv "$work/raw" "$work/source"
+    fi
+    for file in "${files[@]}"; do
+        [[ -s $work/source/$file && ! -L $work/source/$file ]] || fail "Повреждён файл $file"
+    done
+    python3 -m compileall -q "$work/source" || fail 'Ошибка проверки исходников Майнера.'
+    mv -T "$work/source" "$app"
+}
+
 install_star_miner() {
     [[ $EUID -eq 0 ]] || fail 'Запустите установщик с sudo.'
     [[ -t 0 ]] || fail 'Нужен интерактивный терминал SSH.'
@@ -69,18 +107,30 @@ install_star_miner() {
     trap 'exit 130' INT TERM
     export DEBIAN_FRONTEND=noninteractive
     umask 022
-    step 'Star Miner 5.0   /   Подготовка Ubuntu'
-    apt-get update -qq
-    export NEEDRESTART_MODE=l
-    apt-get install --no-upgrade -y -qq ca-certificates git curl iproute2 python3-venv sqlite3
+    step 'Star Miner 5.0.1   /   Проверка пакетов Ubuntu'
+    local missing=() pkg
+    for pkg in ca-certificates curl iproute2 python3-venv sqlite3; do
+        if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true) != "install ok installed" ]]; then
+            missing+=("$pkg")
+        fi
+    done
+    if (( ${#missing[@]} )); then
+        step "Установка пакетов Ubuntu · ${missing[*]}"
+        install_packages update
+        install_packages install --no-upgrade -y "${missing[@]}"
+    fi
+    step 'Пакеты Ubuntu готовы'
     if [[ ! -d $app ]]; then
-        git clone --quiet --depth 1 --branch main https://github.com/svod011929/-Telegram-Stars.git "$work/source"
-        mv "$work/source" "$app"
+        download_miner
+    else
+        step 'Продолжаю с ранее загруженными файлами'
     fi
     cd "$app"
     [[ -f preflight.py && -f antifraud.py ]] || fail "В $app осталась старая установка. Не перезаписываю её."
-    python3 preflight.py ports
-    python3 setup_bot.py ask
+    step 'Проверка портов 80 и 443'
+    timeout 20s python3 preflight.py ports || fail 'Проверка портов не завершилась успешно.'
+    step 'Настройка бота · подготовьте отдельный токен Майнера'
+    python3 -u setup_bot.py ask
     python3 setup_bot.py check
     port=$(python3 setup_bot.py port)
     host=$(python3 setup_bot.py host)
@@ -89,7 +139,11 @@ install_star_miner() {
     local packages=()
     if ! command -v nginx >/dev/null; then packages+=(nginx); fi
     if ! command -v certbot >/dev/null; then packages+=(certbot); fi
-    if (( ${#packages[@]} )); then apt-get install --no-upgrade -y -qq "${packages[@]}"; fi
+    if (( ${#packages[@]} )); then
+        step "Установка · ${packages[*]}"
+        if (( ! ${#missing[@]} )); then install_packages update; fi
+        install_packages install --no-upgrade -y "${packages[@]}"
+    fi
     if [[ -L $nginx_file ]]; then fail "Чужая ссылка конфигурации Nginx"; fi
     if [[ -e $nginx_file ]]; then
         grep -qx '# managed by star-miner' "$nginx_file" || fail 'Обнаружен сторонний конфиг Nginx.'
@@ -102,7 +156,7 @@ install_star_miner() {
         useradd --system --user-group --home-dir /var/lib/star-miner --no-create-home --shell /usr/sbin/nologin star-miner
     fi
     python3 -m venv .venv
-    .venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: -q -r requirements.txt
+    .venv/bin/python -m pip install --disable-pip-version-check --only-binary=:all: --timeout 30 --retries 2 -r requirements.txt
     .venv/bin/python -m pip check
     install -d -m 0755 /var/lib/star-miner-geo /var/www/star-miner-acme/.well-known/acme-challenge
     step 'GeoIP   /   База стран DB-IP Lite'
