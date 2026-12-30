@@ -1,0 +1,439 @@
+import os, tempfile, asyncio, json, hmac, unittest
+from urllib.parse import urlencode
+from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+
+os.environ.update(
+    BOT_TOKEN="123:test",
+    BOT_USERNAME="StarMinerTestBot",
+    GUARD_KEY="z" * 40,
+    ADMIN_IDS="100",
+    GEO_ALLOW="RU,BY",
+    PIARFLOW_TOKEN="test",
+    OP_PROVIDER="piarflow",
+    OP_FALLBACK_PROVIDER="",
+    GUARD_URL="https://test.example",
+)
+import miner as m
+from guard import identify, now
+from aiogram.types import Message, User, Chat, Contact, CallbackQuery
+
+
+def message(uid):
+    return Message(
+        message_id=5,
+        date=now(),
+        chat=Chat(id=uid, type="private"),
+        from_user=User(id=uid, is_bot=False, first_name="Test", language_code="ar"),
+        text="/start 123",
+    )
+
+
+def signed(ts):
+    d = dict(auth_date=str(ts), user=json.dumps({"id": 11}))
+    signature = hmac.digest(
+        hmac.digest(b"WebAppData", b"123:test", "sha256"),
+        f"auth_date={ts}\nuser={d['user']}".encode(),
+        "sha256",
+    ).hex()
+    return urlencode(dict(d, hash=signature))
+
+
+class Tests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        m.DB.path = self.tmp.name + "/test.db"
+        await m.DB.init()
+        await m.SETTINGS.load()
+        m.SETTINGS.cache.update(
+            op_provider="piarflow",
+            op_fallback_provider="",
+            payout_channel_required="0",
+            tgrass_token="test",
+            botohub_token="test",
+        )
+        await m.GUARD.init()
+        self.u = message(11).from_user
+        self.chat = SimpleNamespace(answer=AsyncMock(), bot=AsyncMock())
+        self.offer = dict(
+            status="ok",
+            sponsors=[dict(link="https://t.me/one", price=5, status="unsubscribed")],
+        )
+        self.result = dict(
+            status="ok", sponsors=[dict(link="https://t.me/one", status="subscribed")]
+        )
+
+    async def elapse(self):
+        async with await m.DB.connect() as c:
+            await c.execute("UPDATE api_cooldown SET ts=ts-5")
+            await c.commit()
+
+    async def enter(self):
+        await m.GUARD.remember(11, None)
+        self.assertIn(
+            "Готово", await m.GUARD.record(11, "sig", "RU", ["mark"], "ip", "fp")
+        )
+        await m.ensure_user(message(11))
+        contact = Contact(user_id=11, first_name="Test", phone_number="+79123456789")
+        self.assertFalse(
+            await m.GUARD.contact(11, contact.model_copy(update={"user_id": 12}))
+        )
+        self.assertTrue(await m.GUARD.contact(11, contact))
+        self.assertTrue(await m.GUARD.eligible(11, paid=False))
+        self.assertFalse(await m.GUARD.eligible(11))
+
+    async def prepare(self):
+        await self.enter()
+        with patch.object(
+            m.PIARFLOW, "get_sponsors", AsyncMock(return_value=self.offer)
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+        return await m.get_latest_op_session(11, "piarflow", "v4_access")
+
+    async def test_signature(self):
+        self.assertEqual(identify(signed(now()), "123:test")[0], 11)
+        for value in [
+            signed(now() - 500),
+            signed(now()) + "&user=x",
+            signed(now()) + "1",
+        ]:
+            with self.assertRaises(ValueError):
+                identify(value, "123:test")
+
+    async def test_first(self):
+        handler = AsyncMock()
+        msg = message(11)
+        with (
+            patch.object(Message, "answer", AsyncMock()) as send,
+            patch.object(CallbackQuery, "answer", AsyncMock()),
+        ):
+            await m.gate_update(handler, msg, {})
+            await m.gate_update(
+                handler,
+                CallbackQuery(
+                    id="1",
+                    chat_instance="1",
+                    from_user=self.u,
+                    message=msg,
+                    data="boost:check",
+                ),
+                {},
+            )
+            self.assertTrue(
+                send.call_args.kwargs["reply_markup"].inline_keyboard[0][0].web_app
+            )
+        handler.assert_not_called()
+        self.assertEqual((await m.GUARD.state(11))["referral"], 123)
+
+    async def test_clone(self):
+        await self.enter()
+        for uid, region, mark, ip, fp in [
+            (12, "RU", "mark", "other", "other"),
+            (13, "RU", "other", "ip", "fp"),
+            (14, "EG", "new", "new", "new"),
+        ]:
+            await m.GUARD.remember(uid, None)
+            await m.GUARD.record(uid, str(uid), region, [mark], ip, fp)
+            self.assertEqual((await m.GUARD.state(uid))["until_ts"], 0)
+        await m.GUARD.remember(15, None)
+        self.assertIn(
+            "Готово",
+            await m.GUARD.record(15, "15", "RU", ["unique"], "ip", "different"),
+        )
+
+    async def test_concurrent(self):
+        session = await self.prepare()
+        results = await asyncio.gather(
+            m.grant(session, self.result), m.grant(session, self.result)
+        )
+        self.assertEqual(sum(bool(x) for x in results), 1)
+        self.assertTrue(await m.GUARD.eligible(11))
+        async with await m.DB.connect() as c:
+            await c.execute(
+                "UPDATE users SET last_balance_update=unixepoch()-100,op_completed_at=unixepoch()-100,referrer_id=45"
+            )
+            await c.commit()
+        self.assertEqual(await m.count_active_referrals(45), 1)
+        await m.accrue_balance(11)
+        async with await m.DB.connect() as c:
+            user = await c.execute_fetchone("SELECT * FROM users")
+            self.assertGreater(user["balance"], 0)
+            await c.execute("UPDATE gate SET until_ts=0")
+            await c.commit()
+        self.assertEqual(await m.count_active_referrals(45), 0)
+        self.assertFalse(await m.GUARD.eligible(11))
+
+    async def test_unpaid(self):
+        await self.enter()
+        self.result["sponsors"][0]["status"] = "not_counted"
+        with (
+            patch.object(
+                m.PIARFLOW, "get_sponsors", AsyncMock(return_value=self.offer)
+            ),
+            patch.object(
+                m.PIARFLOW, "check_sponsors", AsyncMock(return_value=self.result)
+            ),
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+        self.assertFalse(await m.GUARD.eligible(11))
+
+    async def test_incomplete(self):
+        for links in [
+            [],
+            ["other"],
+            ["https://t.me/one", "two"],
+            ["https://t.me/one"] * 2,
+        ]:
+            self.assertFalse(m.valid_result(self.result, links))
+        self.assertEqual(m.safe_float("nan"), 0)
+        for x in [0, -5, float("nan"), float("inf")]:
+            with self.assertRaises(RuntimeError):
+                await m.create_withdrawal(11, "test", x)
+
+    async def test_auto(self):
+        await self.enter()
+        with (
+            patch.object(
+                m.PIARFLOW, "get_sponsors", AsyncMock(return_value=self.offer)
+            ),
+            patch.object(
+                m.PIARFLOW, "check_sponsors", AsyncMock(return_value=self.result)
+            ),
+            patch.object(
+                m, "ensure_payout_channel_message_for_id", AsyncMock(return_value=True)
+            ),
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertTrue(await m.GUARD.eligible(11))
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, True, False)
+            self.assertIn("Новых", self.chat.answer.call_args.args[0])
+        self.assertTrue(await m.main_menu_text(AsyncMock(), 11))
+        self.assertTrue(await m.antifraud_text())
+        self.assertTrue(await m.admin_panel_text())
+
+    async def test_money(self):
+        self.assertTrue(await m.grant(await self.prepare(), self.result))
+        async with await m.DB.connect() as c:
+            await c.execute("UPDATE users SET balance=100,phone_verified=1")
+            await c.commit()
+        await m.SETTINGS.set("withdrawals_require_treasury", "0")
+        await m.SETTINGS.set("treasury_enabled", "0")
+        results = await asyncio.gather(
+            *(m.create_withdrawal(11, "@testname", 20) for _ in range(2)),
+            return_exceptions=True,
+        )
+        self.assertEqual(sum(type(x) is int for x in results), 1, results)
+        async with await m.DB.connect() as c:
+            await c.execute("UPDATE users SET withdraw_frozen=1")
+            await c.commit()
+        self.assertFalse((await m.process_withdrawal(1, 100, True))[0])
+        self.assertTrue((await m.process_withdrawal(1, 100, False))[0])
+        self.assertFalse((await m.process_withdrawal(1, 100, False))[0])
+        async with await m.DB.connect() as c:
+            self.assertEqual(
+                (await c.execute_fetchone("SELECT balance FROM users"))["balance"], 100
+            )
+
+    async def test_zero(self):
+        await self.enter()
+        for result in [
+            dict(status="ok", sponsors=[]),
+            dict(status="error"),
+            dict(
+                status="ok",
+                sponsors=[
+                    dict(link="https://t.me/one", price=0, status="unsubscribed")
+                ],
+            ),
+            dict(
+                status="ok",
+                sponsors=[dict(link="https://t.me/one", price=5, status="subscribed")],
+            ),
+        ]:
+            with patch.object(
+                m.PIARFLOW, "get_sponsors", AsyncMock(return_value=result)
+            ):
+                await m.sponsor_flow(self.chat, self.u, False, False)
+            self.assertIsNone(
+                await m.get_latest_op_session(11, "piarflow", "v4_access")
+            )
+            self.assertFalse(await m.GUARD.eligible(11))
+
+    async def test_server(self):
+        import aiohttp
+        from unittest.mock import MagicMock
+
+        await m.GUARD.remember(11, None)
+        with (
+            patch.dict(
+                os.environ,
+                TURNSTILE_SITE_KEY="test",
+                TURNSTILE_SECRET="test",
+                GEO_DB="test",
+                GUARD_PORT="0",
+            ),
+            patch("guard.geoip2.database.Reader") as reader,
+        ):
+            reader.return_value.country.return_value.country.iso_code = "RU"
+            await m.GUARD.start()
+            try:
+                port = m.GUARD.runner.addresses[0][1]
+                url = f"http://127.0.0.1:{port}"
+                response = MagicMock(status=200)
+                response.json = AsyncMock(
+                    return_value=dict(
+                        success=True, hostname="test.example", action="miner"
+                    )
+                )
+                with patch.object(m.GUARD.http, "post") as post:
+                    post.return_value.__aenter__.return_value = response
+                    async with aiohttp.ClientSession() as client:
+                        self.assertEqual((await client.get(url)).status, 200)
+                        data = dict(
+                            marks=["a" * 32],
+                            fp="b" * 64,
+                            auth=signed(now()),
+                            proof="123",
+                        )
+                        self.assertEqual(
+                            (await client.post(url + "/verify", json=data)).status, 403
+                        )
+                        r = await client.post(
+                            url + "/verify",
+                            json=data,
+                            headers={"Origin": m.GUARD.url, "X-Real-IP": "8.8.8.8"},
+                        )
+                        self.assertIn("Готово", await r.text())
+            finally:
+                await m.GUARD.stop()
+
+    async def test_tgrass_and_provider_change(self):
+        await self.enter()
+        m.SETTINGS.cache["op_provider"] = "tgrass"
+        item = dict(link="https://t.me/one", offer_id=78, price=2, subscribed=False)
+        initial = dict(status="not_ok", offers=[item])
+        wrong = dict(status="ok", offers=[dict(item, offer_id=79, subscribed=True)])
+        final = dict(status="ok", offers=[dict(item, subscribed=True)])
+        with patch.object(
+            m.TGRASS, "get_offers", AsyncMock(side_effect=[initial, wrong, final])
+        ) as tg:
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            m.SETTINGS.cache["op_provider"] = "piarflow"
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertFalse(await m.GUARD.eligible(11))
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertTrue(await m.GUARD.eligible(11))
+            self.assertEqual(tg.await_count, 3)
+
+    async def test_botohub(self):
+        await self.enter()
+        m.SETTINGS.cache["op_provider"] = "botohub"
+        item = dict(url="https://t.me/one", resource_id="-1001", completed=False)
+        initial = dict(completed=False, skip=False, tasks=[item])
+        partial = dict(completed=True, skip=False, tasks=[item])
+        final = dict(completed=True, skip=False, tasks=[dict(item, completed=True)])
+        task = dict(
+            completed=False,
+            skip=False,
+            prev_outdated=True,
+            prev_success=False,
+            tasks=["https://t.me/two"],
+        )
+        done = dict(
+            completed=False,
+            skip=False,
+            prev_success=True,
+            prev_outdated=False,
+            tasks=["https://t.me/three"],
+        )
+        with patch.object(
+            m.BOTOHUB_OP,
+            "get_tasks",
+            AsyncMock(side_effect=[initial, partial, final, task, done]),
+        ) as bh:
+            for n in range(5):
+                await self.elapse()
+                await m.sponsor_flow(self.chat, self.u, n >= 3, n not in (0, 3))
+                self.assertEqual(await m.GUARD.eligible(11), n >= 2)
+                self.assertEqual(bh.call_args.kwargs["extended"], n < 3)
+                self.assertEqual((await m.get_boost_remaining(11)) > 0, n == 4)
+
+    async def test_fallback_fake(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_provider="botohub", op_fallback_provider="piarflow")
+        with (
+            patch.object(
+                m.BOTOHUB_OP,
+                "get_tasks",
+                AsyncMock(return_value={"fake": True, "tasks": []}),
+            ),
+            patch.object(m.PIARFLOW, "get_sponsors", AsyncMock()) as pf,
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            pf.assert_not_called()
+            self.assertFalse(await m.GUARD.eligible(11, paid=False))
+            await m.GUARD.record(11, "other", "RU", ["mark"], "ip", "fp")
+            self.assertEqual((await m.GUARD.state(11))["until_ts"], 0)
+
+    async def test_fallback_empty(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_provider="tgrass", op_fallback_provider="piarflow")
+        with (
+            patch.object(
+                m.TGRASS, "get_offers", AsyncMock(return_value={"status": "no_offers"})
+            ),
+            patch.object(
+                m.PIARFLOW, "get_sponsors", AsyncMock(return_value=self.offer)
+            ),
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            self.assertIsNotNone(
+                await m.get_latest_op_session(11, "piarflow", "v4_access")
+            )
+            self.assertFalse(await m.GUARD.eligible(11))
+
+    async def test_no_bypass(self):
+        for p in ("botohub", "tgrass", "piarflow"):
+            m.SETTINGS.cache["op_provider"] = p
+            with patch.object(m, "request_tasks", AsyncMock()) as req:
+                await m.sponsor_flow(self.chat, self.u, False, False)
+                await m.sponsor_flow(self.chat, self.u, True, False)
+                req.assert_not_called()
+
+    async def test_expired_and_denied(self):
+        session = await self.prepare()
+        for d in [
+            dict(self.result, fake=True),
+            dict(self.result, paid=False),
+            dict(self.result, skip=True),
+            dict(self.result, blocked=True),
+        ]:
+            self.assertFalse(await m.grant(session, d))
+        async with await m.DB.connect() as c:
+            await c.execute("UPDATE op_sessions SET created_at=created_at-2000")
+            await c.commit()
+        self.assertFalse(await m.grant(session, self.result))
+
+    async def test_migration(self):
+        session = await self.prepare()
+        async with await m.DB.connect() as c:
+            await c.execute(
+                "UPDATE op_sessions SET status='review',response_json=?",
+                (json.dumps(dict(offer=self.offer, check=self.result)),),
+            )
+            await c.execute(
+                "INSERT INTO receipts VALUES(?,?,?)",
+                (11, session["links"][0], session["id"]),
+            )
+            await c.commit()
+        await m.migrate_reviews()
+        self.assertFalse(await m.GUARD.eligible(11))
+        self.assertTrue(await m.grant(session, self.result))

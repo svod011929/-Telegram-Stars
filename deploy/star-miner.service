@@ -1,0 +1,27 @@
+[Unit]
+Description=Star Miner Telegram bot and Mini App
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=star-miner
+Group=star-miner
+WorkingDirectory=/opt/star-miner
+EnvironmentFile=/etc/star-miner/bot.env
+ExecStart=/opt/star-miner/.venv/bin/python -B /opt/star-miner/miner.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+StateDirectory=star-miner
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

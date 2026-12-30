@@ -1,0 +1,217 @@
+"""Interactive provisioning. No credentials in command-line parameters."""
+
+import getpass
+import json
+import os
+import re
+import secrets
+import socket
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+CONFIG = Path("/etc/star-miner/bot.env")
+SERVICES = {"1": "piarflow", "2": "tgrass", "3": "botohub"}
+REGIONS = {"RU", "BY", "KZ", "AM", "AZ", "KG", "TJ", "UZ", "TM", "MD"}
+
+
+def ask(label, pattern=None, *, secret=False, default=""):
+    while True:
+        prompt = f"  {label}" + (f" [{default}]" if default else "") + " › "
+        answer = (
+            getpass.getpass(prompt) if secret else input(prompt)
+        ).strip() or default
+        if re.fullmatch(pattern or r"[A-Za-z0-9._~+/=:@-]{1,512}", answer):
+            return answer
+        print("  Проверьте формат и повторите ввод.")
+
+
+def telegram(token, method, **payload):
+    request = urllib.request.Request(
+        "https://api.telegram.org/bot" + token + "/" + method,
+        json.dumps(payload).encode(),
+        {"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            result = json.load(response)
+        if result.get("ok") is True:
+            return result["result"]
+    except Exception:
+        pass
+    raise RuntimeError(
+        f"Telegram не подтвердил {method}. Проверьте токен, сеть и доступность API."
+    )
+
+
+def domain(raw):
+    name = (
+        raw.lower()
+        .removeprefix("https://")
+        .removeprefix("http://")
+        .rstrip("/")
+        .rstrip(".")
+    )
+    if len(name) > 253 or not re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", name
+    ):
+        raise ValueError
+    return name
+
+
+def collect():
+    print("\n  1/5   Telegram · токен из @BotFather, ввод скрыт")
+    while True:
+        token = ask("Токен бота", r"[0-9]{5,16}:[\w-]{25,100}", secret=True)
+        try:
+            me = telegram(token, "getMe")
+            if me.get("is_bot") and re.fullmatch("[a-zA-Z0-9_]+", me["username"]):
+                break
+        except RuntimeError as err:
+            print(" ", err)
+    print("  Подключён @" + me["username"])
+    print("\n  2/5   Адрес Mini App · отдельное доменное имя, DNS без CDN")
+    while True:
+        try:
+            host = domain(input("  Домен, например verify.example.org › ").strip())
+            ips = sorted(
+                {
+                    x[4][0]
+                    for x in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                }
+            )
+            print("  DNS → " + ", ".join(ips))
+            break
+        except (ValueError, OSError):
+            print("  Укажите действующий домен без пути. Проверьте записи A и AAAA.")
+    print("\n  3/5   Администратор и сертификат")
+    admins = (
+        ask(
+            "Числовой Telegram ID, несколько через запятую",
+            r"[1-9][0-9]{0,15}(?:,\s*[1-9][0-9]{0,15})*",
+        )
+        .replace(" ", "")
+        .replace("\t", "")
+    )
+    email = ask(
+        "Почта для Let's Encrypt",
+        r"[A-Za-z0-9][A-Za-z0-9._+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}",
+    )
+    print("\n  4/5   Рекламные сервисы · 1 PiarFlow   2 Tgrass   3 BotoHub")
+    primary = SERVICES[ask("Основной сервис", "[123]", default="1")]
+    providers = {primary: ask("API-токен " + primary, secret=True)}
+    others = {k: v for k, v in SERVICES.items() if v != primary}
+    for key, value in others.items():
+        if ask("Подключить " + value + "? 1 да, 0 нет", "[01]", default="0") == "1":
+            providers[value] = ask("API-токен " + value, secret=True)
+    backup = ""
+    if len(providers) > 1:
+        choices = {k: v for k, v in others.items() if v in providers}
+        print(
+            "  Резервный сервис · 0 выключен, "
+            + ", ".join(k + " " + v for k, v in choices.items())
+        )
+        backup = choices.get(
+            ask("Резерв", "[0" + "".join(choices) + "]", default=next(iter(choices))),
+            "",
+        )
+    print("\n  5/5   Защита · создайте виджет Turnstile в режиме Managed для " + host)
+    print("  https://dash.cloudflare.com/?to=/:account/turnstile")
+    site = ask("Публичный Site Key", r"[A-Za-z0-9_-]{10,128}")
+    secret = ask("Закрытый Secret Key", r"[A-Za-z0-9_-]{10,256}", secret=True)
+    if site == secret or re.fullmatch("[123]x0+[A-Z]{2}", site):
+        raise RuntimeError("Укажите разные рабочие ключи Turnstile.")
+    while True:
+        codes = ask(
+            "Страны через запятую",
+            r"[a-zA-Z]{2}(?:,[a-zA-Z]{2})*",
+            default="RU,BY,KZ,AM,AZ,KG,TJ,UZ",
+        ).upper()
+        if set(codes.split(",")) <= REGIONS:
+            break
+        print("  Допустимо: " + ", ".join(sorted(REGIONS)))
+    return dict(
+        BOT_TOKEN=token,
+        BOT_USERNAME=me["username"],
+        ADMIN_IDS=admins,
+        ACME_EMAIL=email,
+        GUARD_URL="https://" + host,
+        GUARD_KEY=secrets.token_hex(32),
+        GUARD_PORT="8091",
+        GEO_DB="/var/lib/star-miner-geo/country.mmdb",
+        GEO_ALLOW=codes,
+        DATABASE_PATH="/var/lib/star-miner/star_miner.sqlite3",
+        TURNSTILE_SITE_KEY=site,
+        TURNSTILE_SECRET=secret,
+        PAYOUT_CHANNEL_REQUIRED="0",
+        OP_PROVIDER=primary,
+        OP_FALLBACK_PROVIDER=backup,
+        **{p.upper() + "_TOKEN": providers.get(p, "") for p in SERVICES.values()},
+    )
+
+
+def save(values, path):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        for key, value in values.items():
+            if not re.fullmatch("[A-Za-z0-9_./~+:=@,-]*", value):
+                raise ValueError(key)
+            f.write(f"{key}={value}\n")
+    os.replace(f.name, path)
+
+
+def configure_menu(values):
+    token = values["BOT_TOKEN"]
+    telegram(
+        token,
+        "setChatMenuButton",
+        menu_button={
+            "type": "web_app",
+            "text": "Проверка",
+            "web_app": {"url": values["GUARD_URL"] + "/"},
+        },
+    )
+    telegram(
+        token,
+        "setMyCommands",
+        commands=[
+            {"command": key, "description": desc}
+            for key, desc in [
+                ("start", "Начать и пройти проверку"),
+                ("menu", "Майнинг и баланс"),
+                ("help", "Помощь"),
+                ("cancel", "Отменить действие"),
+            ]
+        ],
+    )
+
+
+def main():
+    if sys.argv[1] == "ask":
+        if CONFIG.exists():
+            print(
+                "  Сохранены предыдущие ответы. Продолжаю с тем же конфигом и ключом."
+            )
+            return
+        save(collect(), CONFIG)
+        return
+    values = dict(
+        line.split("=", 1)
+        for line in CONFIG.read_text().splitlines()
+        if line and not line.startswith("#")
+    )
+    if sys.argv[1] == "menu":
+        configure_menu(values)
+    elif sys.argv[1] == "host":
+        print(domain(values["GUARD_URL"]))
+    elif sys.argv[1] == "email":
+        print(values["ACME_EMAIL"])
+    elif sys.argv[1] == "username":
+        print(values["BOT_USERNAME"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, KeyboardInterrupt, EOFError) as err:
+        sys.exit(str(err) or "Установка прервана.")

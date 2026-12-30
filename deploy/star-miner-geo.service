@@ -1,0 +1,13 @@
+[Unit]
+Description=Update DB-IP Lite for Star Miner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/star-miner/.venv/bin/python -I -B /opt/star-miner/update_geo.py --timer
+ProtectSystem=strict
+ReadWritePaths=/var/lib/star-miner-geo
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true

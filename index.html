@@ -1,0 +1,15 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Проверка входа</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#100f18;color:#faf9ff;font:16px/1.5 system-ui}
+main{max-width:440px;margin:auto;padding:9vh 16px}b{color:#bea3ff;font-size:13px;letter-spacing:2px}
+h1{font-size:30px;line-height:1.15}p,details{color:#bbb8cc}details{font-size:14px;margin:18px 0}
+button{border:0;border-radius:15px;background:#b89aff;color:#151126;width:100%;padding:16px;font:bold 16px system-ui}
+button:disabled{opacity:.5}#status{color:white}
+</style><main><b>✦ &nbsp; STAR MINER &nbsp; / &nbsp; 01</b><h1>Проверка входа</h1>
+<p>Один аккаунт на устройство. Сначала проверим подключение, затем бот попросит поделиться своим контактом для сверки региона.</p>
+<details><summary>Какие данные используются</summary>Telegram ID, время входа, страна по IP, случайные метки в браузере и Telegram, признаки браузера, экрана, платформы, часового пояса, языка и процессора. Для выявления повторов сервер хранит хеши меток и сети до 30 дней между очистками. Используется Cloudflare Turnstile. Контакт отправляется в чат с ботом. Для проверки входа сохраняется хеш номера. При выводе возможен отдельный запрос номера с его сохранением.</details>
+<div class="cf-turnstile" data-sitekey="SITE_KEY" data-action="miner" data-theme="dark" data-size="flexible" data-callback="readyProof" data-expired-callback="expiredProof"></div>
+<p id="status" role="status">Дождитесь проверки защиты.</p><button disabled id="go">Проверить и продолжить</button><p style="font-size:12px"><a style="color:#bea3ff" href="https://db-ip.com/">IP Geolocation by DB-IP</a></p></main>
+<script src="https://telegram.org/js/telegram-web-app.js"></script><script src="/app.js"></script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></html>
