@@ -14,21 +14,44 @@ apply_update() {
     work=$(mktemp -d "$app/.update.XXXXXXXX")
     changed=0
     trap cleanup EXIT
-    files=(miner.py providers.py)
+    files=(miner.py providers.py guard.py)
     for f in "${files[@]}"; do
         [[ -f $f && ! -L $f ]] || exit 1
         curl --proto '=https' -fsSL --max-time 45 --retry 2 "https://raw.githubusercontent.com/svod011929/-Telegram-Stars/${1:-main}/$f" -o "$work/$f"
     done
     (cd "$work" && sha256sum -c - <<'HASHES'
-f0adabc11b4e7bc81c6025aa23f47faf07739524f9b432135a79a3d157015231  miner.py
+6ba4d2ed17fd7ed37131f4863ee939f9c805a80ced0f9d2be7347ba3c4ae3285  miner.py
 8b8768411abec7ae8818b0309857ebb7662c98c718f77606f60af857a5e2db3f  providers.py
+b0cc7b0eb0fc8a0f5c9893efdc70704450d1486cfabf6efa257eeb9419ae8e12  guard.py
 HASHES
     )
-    .venv/bin/python -I -m py_compile "$work/miner.py" "$work/providers.py"
+    .venv/bin/python -I -m py_compile "$work/miner.py" "$work/providers.py" "$work/guard.py"
     backup=$(mktemp -d /etc/star-miner/backup-5.1.XXXXXXXX)
     cp -p "$conf" "${files[@]}" "$backup/"
     echo "Резервная копия $backup"
     changed=1
+    .venv/bin/python -I - "$conf" <<'PY'
+import os,re,sys,tempfile
+from pathlib import Path
+path=Path(sys.argv[1])
+raw=path.read_bytes()
+lines=raw.splitlines(keepends=True)
+for i,line in enumerate(lines):
+    if not re.match(rb"^\s*GEO_ALLOW\s*=",line):
+        continue
+    codes=line.split(b"=",1)[1].strip().strip(b"\"'").upper()
+    if not re.fullmatch(rb"[A-Z]{2}(?:\s*,\s*[A-Z]{2})*",codes):
+        sys.exit("Проверьте формат GEO_ALLOW в bot.env")
+    regions=[v.strip() for v in codes.split(b",")]
+    if b"UA" not in regions:
+        regions.append(b"UA")
+    lines[i]=b"GEO_ALLOW="+b",".join(regions)+b"\n"
+updated=b"".join(lines)
+if updated!=raw:
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as out:
+        out.write(updated)
+    os.replace(out.name,path)
+PY
     for f in "${files[@]}"; do
         chmod 644 "$work/$f"
         mv -fT "$work/$f" "$app/$f"
@@ -37,7 +60,7 @@ HASHES
     sleep 6
     systemctl is-active --quiet star-miner.service
     changed=0
-    echo 'Star Miner 5.1.4 запущен. Откройте /admin → Проверить все сервисы ОП.'
+    echo 'Star Miner 5.1.5 запущен. Украина добавлена в разрешённые регионы.'
 }
 
 cleanup() {

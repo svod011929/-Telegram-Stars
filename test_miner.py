@@ -8,7 +8,7 @@ os.environ.update(
     BOT_USERNAME="StarMinerTestBot",
     GUARD_KEY="z" * 40,
     ADMIN_IDS="100",
-    GEO_ALLOW="RU,BY",
+    GEO_ALLOW="RU,BY,UA",
     PIARFLOW_TOKEN="test",
     OP_PROVIDER="piarflow",
     OP_FALLBACK_PROVIDER="",
@@ -889,6 +889,74 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await m.main_menu_text(AsyncMock(), 11))
         self.assertTrue(await m.antifraud_text())
         self.assertTrue(await m.admin_panel_text())
+
+    async def test_ua_contact(self):
+        await m.GUARD.remember(11, None)
+        self.assertIn(
+            "Готово", await m.GUARD.record(11, "ukraine", "UA", ["ua"], "ip", "fp")
+        )
+        await m.ensure_user(message(11))
+        contact = Contact(user_id=11, first_name="Demo", phone_number="+380501234567")
+        self.assertTrue(await m.GUARD.contact(11, contact))
+        self.assertTrue(await m.GUARD.eligible(11, paid=False))
+        self.assertFalse(await m.GUARD.eligible(11))
+
+    async def test_payout_referral_threshold(self):
+        self.assertTrue(await m.grant(await self.prepare(), self.result))
+        await m.SETTINGS.set("withdrawals_require_treasury", "0")
+        await m.SETTINGS.set("treasury_enabled", "0")
+        async with await m.DB.connect() as c:
+            await c.execute(
+                "UPDATE users SET balance=100,phone_verified=1 WHERE telegram_id=11"
+            )
+            await c.executemany(
+                "INSERT INTO users(telegram_id,referrer_id) VALUES(?,11)",
+                [(i,) for i in range(21, 31)],
+            )
+            await c.execute("UPDATE users SET is_banned=1 WHERE telegram_id=21")
+            await c.execute("INSERT INTO provider_flags VALUES(21,unixepoch()+500)")
+            await c.commit()
+        self.assertEqual(await m.payout_referrals(11), (1, 10))
+        self.assertFalse(await m.referral_payout_error(11))
+        wid = await m.create_withdrawal(11, "@testname", 20)
+        async with await m.DB.connect() as c:
+            await c.execute("INSERT INTO af_list VALUES(22,'deny',100,unixepoch())")
+            await c.commit()
+        self.assertTrue(await m.GUARD.eligible(11))
+        self.assertGreater(await m.get_speed_per_hour(11), 0)
+        ok, record = await m.process_withdrawal(wid, 100, True)
+        self.assertFalse(ok)
+        self.assertIn("2 из 10", record["error"])
+        self.assertTrue((await m.process_withdrawal(wid, 100, False))[0])
+        with self.assertRaisesRegex(RuntimeError, "2 из 10"):
+            await m.create_withdrawal(11, "@testname", 20)
+        async with await m.DB.connect() as c:
+            await c.execute("DELETE FROM af_list WHERE uid=22")
+            await c.execute("DELETE FROM users WHERE telegram_id=30")
+            await c.commit()
+        self.assertIn("1 из 9", await m.referral_payout_error(11))
+        async with await m.DB.connect() as c:
+            await c.execute("DELETE FROM provider_flags")
+            await c.execute("UPDATE users SET is_banned=0")
+            await c.commit()
+        self.assertFalse(await m.referral_payout_error(11))
+        self.assertTrue(await m.create_withdrawal(11, "@testname", 20))
+
+    async def test_referral_device_and_phone(self):
+        await self.enter()
+        self.assertEqual(await m.payout_referrals(11), (0, 0))
+        await m.GUARD.remember(12, 11)
+        await m.GUARD.record(12, "device", "RU", ["mark"], "other", "other")
+        await m.GUARD.remember(13, 11)
+        await m.GUARD.remember(14, 11)
+        await m.GUARD.record(14, "geo", "EG", ["unique14"], "new", "new")
+        self.assertEqual(await m.payout_referrals(11), (1, 1))
+        async with await m.DB.connect() as c:
+            await c.execute("INSERT INTO af_list VALUES(12,'allow',100,unixepoch())")
+            await c.execute("INSERT INTO users(telegram_id,referrer_id) VALUES(15,11)")
+            await m.af.log(c, 15, "contact", "повтор номера", 100)
+            await c.commit()
+        self.assertEqual(await m.payout_referrals(11), (1, 1))
 
     async def test_money(self):
         self.assertTrue(await m.grant(await self.prepare(), self.result))

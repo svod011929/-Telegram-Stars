@@ -16,9 +16,9 @@ import geoip2.database
 from geoip2.errors import AddressNotFoundError
 import phonenumbers
 
-REGIONS = {"RU", "BY", "KZ", "AM", "AZ", "KG", "TJ", "UZ", "TM", "MD"}
+REGIONS = {"RU", "BY", "KZ", "AM", "AZ", "KG", "TJ", "UZ", "TM", "MD", "UA"}
 ALLOWED = REGIONS.intersection(
-    os.getenv("GEO_ALLOW", "RU,BY,KZ,AM,AZ,KG,TJ,UZ").upper().split(",")
+    os.getenv("GEO_ALLOW", "RU,BY,KZ,AM,AZ,KG,TJ,UZ,UA").upper().split(",")
 )
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS gate(

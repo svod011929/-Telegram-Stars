@@ -107,7 +107,7 @@ install_star_miner() {
     trap 'exit 130' INT TERM
     export DEBIAN_FRONTEND=noninteractive
     umask 022
-    step 'Star Miner 5.1.4   /   Проверка пакетов Ubuntu'
+    step 'Star Miner 5.1.5   /   Проверка пакетов Ubuntu'
     local missing=() pkg
     for pkg in ca-certificates curl iproute2 python3-venv sqlite3; do
         if [[ $(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true) != "install ok installed" ]]; then

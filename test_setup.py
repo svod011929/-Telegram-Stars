@@ -68,6 +68,7 @@ class WizardTest(unittest.TestCase):
             values = dict(line.split("=", 1) for line in contents.splitlines())
             self.assertEqual(values["TRAFIX_BOT_KEY"], "test_trafix")
             self.assertNotIn("test_trafix", out.getvalue())
+            self.assertIn("UA", values["GEO_ALLOW"].split(","))
             self.assertEqual(values["OP_PROVIDER"], "tgrass")
             self.assertEqual(values["OP_FALLBACK_PROVIDER"], "botohub")
             self.assertEqual(values["ADMIN_IDS"], "100000001,100000002")

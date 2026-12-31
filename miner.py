@@ -78,7 +78,7 @@ load_dotenv()
 import antifraud as af
 from guard import Guard, ALLOWED
 
-APP_VERSION = "5.1.4"
+APP_VERSION = "5.1.5"
 TGRASS_DEFAULT_URL = "https://tgrass.space/offers"
 TGRASS_RESET_DEFAULT_URL = "https://tgrass.space/reset_offers"
 BOTOHUB_OP_DEFAULT_URL = "https://botohub.me/get-tasks"
@@ -4387,6 +4387,58 @@ def phone_request_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
+async def payout_referrals(uid, db=None):
+    """Count direct referrals once, including clones caught before user creation."""
+    if db is None:
+        async with await DB.connect() as conn:
+            return await payout_referrals(uid, conn)
+    row = await db.execute_fetchone(
+        """
+        WITH refs(id) AS (
+            SELECT telegram_id FROM users WHERE referrer_id=:uid AND telegram_id<>:uid
+            UNION ALL
+            SELECT g.uid FROM gate g WHERE g.referral=:uid AND g.uid<>:uid
+            AND NOT EXISTS(SELECT 1 FROM users u WHERE u.telegram_id=g.uid)
+        ), assessed AS (
+            SELECT r.id,
+                (u.telegram_id IS NOT NULL AND
+                  (g.uid IS NULL OR g.phone IS NOT NULL OR u.captcha_passed=1 OR u.op_completed=1)) registered,
+                CASE
+                  WHEN u.is_banned=1 OR a.kind='deny' OR p.expires>:ts THEN 1
+                  WHEN f.updated_at>:ts-86400 AND
+                    CASE WHEN json_valid(f.metrics_json) THEN json_type(f.metrics_json,'$.is_fake')='true' ELSE 0 END THEN 1
+                  WHEN a.kind='allow' THEN 0
+                  WHEN EXISTS (SELECT 1 FROM af_events e WHERE e.uid=r.id
+                      AND e.stamp>:ts-2592000 AND (
+                        (e.event='contact' AND e.detail='повтор номера' AND e.score>=100)
+                        OR (e.event='deny' AND e.score>=75 AND
+                          (e.detail LIKE '%метка устройства%' OR e.detail LIKE '%автоматизация%'))
+                      )) THEN 1
+                  ELSE 0 END bad
+            FROM refs r
+            LEFT JOIN users u ON u.telegram_id=r.id
+            LEFT JOIN gate g ON g.uid=r.id
+            LEFT JOIN af_list a ON a.uid=r.id
+            LEFT JOIN provider_flags p ON p.uid=r.id
+            LEFT JOIN fraud_scores f ON f.user_id=r.id
+        )
+        SELECT count(*) total,coalesce(sum(bad),0) bad FROM assessed WHERE registered OR bad
+    """,
+        {"uid": uid, "ts": now_ts()},
+    )
+    return row["bad"], row["total"]
+
+
+async def referral_payout_error(uid, db=None):
+    bad, total = await payout_referrals(uid, db)
+    if bad * 10 <= total:
+        return ""
+    return (
+        f"Вывод временно недоступен. Проверку не прошли {bad} из {total} приглашённых. "
+        "Вывод откроется, когда доля снизится до 10% или меньше. Если это ошибка, обратитесь в поддержку."
+    )
+
+
 async def withdrawal_policy_check(user_id: int, amount: float) -> tuple[bool, str]:
     phone_allowed, phone_message = await withdrawal_phone_policy_check(user_id)
     if not phone_allowed:
@@ -4396,16 +4448,9 @@ async def withdrawal_policy_check(user_id: int, amount: float) -> tuple[bool, st
     if not geo_allowed:
         return False, geo_message
 
-    (
-        quality_allowed,
-        quality_message,
-        _quality_report,
-    ) = await referral_quality_policy_check(user_id)
-    if not quality_allowed:
-        return False, quality_message
-
-    # Дополнительный скоринговый антифрод больше не блокирует вывод автоматически.
-    # Остаются ручная заморозка админом, лимиты выплат, казна и подтверждение телефона.
+    error = await referral_payout_error(user_id)
+    if error:
+        return False, error
 
     async with await DB.connect() as db:
         user = await db.execute_fetchone(
@@ -4534,6 +4579,9 @@ async def create_withdrawal(
         await db.execute("BEGIN IMMEDIATE")
         if not await GUARD.eligible(user_id, db):
             raise RuntimeError("Подтвердите доступ через /start.")
+        error = await referral_payout_error(user_id, db)
+        if error:
+            raise RuntimeError(error)
         if await db.execute_fetchone(
             "SELECT 1 FROM withdrawals WHERE user_id=? AND status='pending'", (user_id,)
         ):
@@ -4635,6 +4683,9 @@ async def process_withdrawal(
                 withdrawal, error="Проверьте доступ, заморозку и резерв пользователя."
             )
         if approve:
+            error = await referral_payout_error(user_id, db)
+            if error:
+                return False, dict(withdrawal, error=error)
             for setting, who in [
                 ("daily_payout_limit", None),
                 ("user_daily_payout_limit", user_id),
@@ -7078,6 +7129,11 @@ async def cb_withdraw_start(callback: CallbackQuery, state: FSMContext) -> None:
         return
     if not await ensure_user_access_callback(callback, callback.bot):
         return
+    error = await referral_payout_error(callback.from_user.id)
+    if error:
+        return await callback.message.answer(
+            error, reply_markup=await back_to_menu_keyboard()
+        )
     await accrue_balance(callback.from_user.id)
     stats = await get_user_stats(callback.from_user.id)
     user = stats["user"]
@@ -9403,7 +9459,7 @@ async def admin_user_text(row: aiosqlite.Row) -> str:
     if referrer:
         referrer_line = public_user_link(referrer)
     geo = await referral_geo_report(user_id)
-    quality = await referral_quality_report(user_id)
+    bad_refs, total_refs = await payout_referrals(user_id)
     geo_parts = []
     for code, count in sorted(
         geo["by_country"].items(), key=lambda item: item[1], reverse=True
@@ -9452,10 +9508,8 @@ async def admin_user_text(row: aiosqlite.Row) -> str:
         f"Гео рефералов: <b>{h(geo_line)}</b>\n"
         f"Разрешённое гео для вывода: <b>{format_amount(geo['percent'])}%</b> "
         f"({geo['allowed_count']}/{geo['total']})\n"
-        f"Качество рефералов: <b>{format_amount(quality['good_percent'])}% good</b>, "
-        f"bad <b>{format_amount(quality['bad_percent'])}%</b> "
-        f"({quality['bad']}/{quality['total']}), лимит bad "
-        f"<b>{format_amount(quality['max_bad_percent'])}%</b>\n\n"
+        f"Антифрод рефералов — <b>{bad_refs} из {total_refs}</b> ({format_amount(100 * bad_refs / max(1, total_refs), 2)}%)\n"
+        f"Ограничение вывода при доле свыше 10% — <b>{'действует' if bad_refs * 10 > total_refs else 'нет'}</b>\n\n"
         f"Заявок всего: <b>{withdrawals['total_count'] or 0}</b>\n"
         f"Ожидает: <b>{withdrawals['pending_count'] or 0}</b> "
         f"на <b>{format_amount(withdrawals['pending_amount'] or 0)}</b> {h(currency)}\n"

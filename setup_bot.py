@@ -13,7 +13,7 @@ from pathlib import Path
 
 CONFIG = Path("/etc/star-miner/bot.env")
 SERVICES = {"1": "piarflow", "2": "tgrass", "3": "botohub"}
-REGIONS = {"RU", "BY", "KZ", "AM", "AZ", "KG", "TJ", "UZ", "TM", "MD"}
+REGIONS = {"RU", "BY", "KZ", "AM", "AZ", "KG", "TJ", "UZ", "TM", "MD", "UA"}
 
 
 def ask(label, pattern=None, *, secret=False, default=""):
@@ -155,7 +155,7 @@ def collect():
         codes = ask(
             "Страны через запятую",
             r"[a-zA-Z]{2}(?:,[a-zA-Z]{2})*",
-            default="RU,BY,KZ,AM,AZ,KG,TJ,UZ",
+            default="RU,BY,KZ,AM,AZ,KG,TJ,UZ,UA",
         ).upper()
         if set(codes.split(",")) <= REGIONS:
             break
