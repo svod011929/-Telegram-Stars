@@ -212,6 +212,286 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             await m.sponsor_flow(self.chat, self.u, False, False)
             self.assertIn("trafix", [args.args[0] for args in req.await_args_list])
 
+    async def test_op_key_override_restart_http_reset(self):
+        state = AsyncMock()
+        key = "piarflow_token"
+        state.get_data.return_value = {"setting_key": key}
+        new = "new_demo_token_123"
+        msg = SimpleNamespace(
+            from_user=message(100).from_user,
+            text="Bearer " + new,
+            delete=AsyncMock(),
+            answer=AsyncMock(),
+        )
+        with patch.dict(os.environ, PIARFLOW_TOKEN="old_demo_token"):
+            await m.admin_set_setting_value(msg, state)
+            msg.delete.assert_awaited_once()
+            self.assertNotIn(new, str(msg.answer.call_args))
+            await m.SETTINGS.load()
+            self.assertEqual(await m.SETTINGS.get(key), new)
+            self.assertIn("из админки", await m.shown_setting_value(key))
+            with patch.object(m.aiohttp.ClientSession, "post") as post:
+                resp = post.return_value.__aenter__.return_value
+                resp.status = 200
+                resp.text = AsyncMock(return_value=json.dumps(self.offer))
+                await m.PIARFLOW.get_sponsors(self.u, 11, mode="v4_access")
+                self.assertEqual(
+                    post.call_args.kwargs["headers"]["Authorization"], "Bearer " + new
+                )
+            msg.text = "invalid key"
+            await m.admin_set_setting_value(msg, state)
+            self.assertEqual(await m.SETTINGS.get(key), new)
+            cb = SimpleNamespace(
+                from_user=msg.from_user,
+                data="admin:setvalue:piarflow_token:empty",
+                answer=AsyncMock(),
+                message=AsyncMock(),
+            )
+            await m.cb_admin_setvalue_setting(cb)
+            self.assertEqual(await m.SETTINGS.get(key), "old_demo_token")
+            for name in ["tgrass_token", "botohub_token"]:
+                with patch.dict(os.environ, {name.upper(): "old"}):
+                    await m.SETTINGS.set(name, new)
+                    self.assertEqual(await m.SETTINGS.get(name), new)
+
+    async def test_trafix_admin_test(self):
+        cb = SimpleNamespace(
+            from_user=message(100).from_user, answer=AsyncMock(), message=AsyncMock()
+        )
+        await m.cb_admin_tgrass(cb)
+        for kb in (
+            await m.settings_category_keyboard("trafix"),
+            cb.message.edit_text.call_args.kwargs["reply_markup"],
+        ):
+            self.assertIn(
+                "admin:trafix:test",
+                [b.callback_data for row in kb.inline_keyboard for b in row],
+            )
+        m.SETTINGS.cache.update(trafix_token="live_dummy_token")
+        offer = self.trafix_offer()
+        offer["sponsors"][0]["title"] = "A <B>"
+        with patch.object(m.aiohttp.ClientSession, "post") as post:
+            resp = post.return_value.__aenter__.return_value
+            resp.status = 200
+            resp.json = AsyncMock(return_value=offer)
+            await m.cb_admin_trafix_test(cb)
+            self.assertEqual(post.call_args.kwargs["json"]["user"]["id"], 100)
+            text = cb.message.answer.call_args.args[0]
+            self.assertIn("A &lt;B&gt;", text)
+            self.assertIn("pending", text)
+            self.assertNotIn("live_dummy_token", text)
+            self.assertNotIn("sidt1", text)
+            self.assertNotIn(chr(92) + "n", text)
+            resp.status = 401
+            await m.cb_admin_trafix_test(cb)
+            self.assertIn("401", cb.message.answer.call_args.args[0])
+            cb.from_user = self.u
+            await m.cb_admin_trafix_test(cb)
+            self.assertEqual(post.call_count, 2)
+        async with await m.DB.connect() as c:
+            for table in ("op_sessions", "receipts", "payments"):
+                self.assertFalse(await c.execute_fetchone("SELECT 1 FROM " + table))
+
+    async def test_trafix_test_states(self):
+        self.assertIn(
+            "только регистрация", m.trafix_report(self.trafix_offer(kind="register"))
+        )
+        for status in ("no_offers", "completed"):
+            self.assertIn("новых заданий нет", m.trafix_report(dict(status=status)))
+        cb = SimpleNamespace(
+            from_user=message(100).from_user, answer=AsyncMock(), message=AsyncMock()
+        )
+        with (
+            patch.dict(os.environ, TRAFIX_BOT_KEY=""),
+            patch.object(
+                m, "trafix_request", AsyncMock(return_value=self.trafix_offer())
+            ) as req,
+        ):
+            await m.cb_admin_trafix_test(cb)
+            req.assert_not_called()
+            m.SETTINGS.cache["trafix_token"] = "tfx_test_dummy"
+            await m.cb_admin_trafix_test(cb)
+            self.assertIn("Песочница", cb.message.answer.call_args.args[0])
+            await m.save_op_session(
+                100,
+                "rotation",
+                "v4_access",
+                [],
+                dict(parts=[dict(name="trafix", until=m.now_ts() + 300)]),
+            )
+            await m.cb_admin_trafix_test(cb)
+            self.assertIn("активные задания", cb.message.answer.call_args.args[0])
+            req.assert_awaited_once()
+
+    async def test_unpaid_play_through_gate(self):
+        await self.enter()
+
+        async def route(event, data):
+            return await data["fn"](event, self.chat.bot)
+
+        with (
+            patch.object(Message, "edit_text", AsyncMock()) as edit,
+            patch.object(Message, "answer", AsyncMock()),
+            patch.object(CallbackQuery, "answer", AsyncMock()),
+            patch.object(m, "queue_bh_views_ad"),
+            patch.object(m, "sponsor_flow", AsyncMock()) as op,
+        ):
+            for action, fn in [
+                ("game:sectors", m.cb_game_sectors),
+                ("game:sector:" + next(iter(m.STAR_SECTORS)), m.cb_game_sector_start),
+                ("game:station", m.cb_game_station),
+                ("game:artifacts", m.cb_game_artifacts),
+                ("game:anomaly", m.cb_game_anomaly),
+            ]:
+                cb = CallbackQuery(
+                    id="1",
+                    from_user=self.u,
+                    message=message(11),
+                    chat_instance="11",
+                    data=action,
+                )
+                await m.gate_update(route, cb, {"fn": fn})
+                self.assertTrue(edit.await_count, action)
+                edit.reset_mock()
+            op.assert_not_called()
+            profile = await m.load_star_mining_profile(11)
+            self.assertGreater(m.expedition_remaining(profile), 0)
+            for action in ["boost:start", "withdraw:start", "game:upgrade:test"]:
+                handler = AsyncMock()
+                await m.gate_update(handler, cb.model_copy(update={"data": action}), {})
+                handler.assert_not_called()
+            await m.accrue_balance(11)
+            self.assertFalse(await m.GUARD.eligible(11))
+            async with await m.DB.connect() as c:
+                self.assertEqual(
+                    (
+                        await c.execute_fetchone(
+                            "SELECT balance FROM users WHERE telegram_id=11"
+                        )
+                    )["balance"],
+                    0,
+                )
+
+    async def test_piarflow_repeat_partial_then_menu(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1", op_rotation_limit="2")
+        links = [
+            "https://t.me/old",
+            "https://t.me/free",
+            "https://t.me/paid",
+            "https://t.me/expired",
+        ]
+        offers = [
+            dict(link=link, status="unsubscribed", price=0 if i == 1 else 2)
+            for i, link in enumerate(links)
+        ]
+        async with await m.DB.connect() as c:
+            await c.execute("INSERT INTO receipts VALUES(11,?,123)", (links[0],))
+            await c.commit()
+        with (
+            patch.object(
+                m.PIARFLOW,
+                "get_sponsors",
+                AsyncMock(return_value=dict(status="ok", sponsors=offers)),
+            ),
+            patch.object(
+                m.PIARFLOW,
+                "check_sponsors",
+                AsyncMock(
+                    return_value=dict(
+                        status="ok",
+                        sponsors=[
+                            dict(link=links[2], status="subscribed"),
+                            dict(link=links[3], status="not_counted"),
+                        ],
+                    )
+                ),
+            ),
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            session = await m.get_latest_op_session(11, "rotation", "v4_access")
+            self.assertEqual(session["links"], links[2:])
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertTrue(await m.GUARD.eligible(11))
+            self.assertIn("МАЙНИНГ АКТИВЕН", self.chat.answer.call_args.args[0])
+            async with await m.DB.connect() as c:
+                self.assertFalse(
+                    await c.execute_fetchone(
+                        "SELECT 1 FROM receipts WHERE link=?", (links[3],)
+                    )
+                )
+
+    async def test_op_limits_and_errors(self):
+        with patch.object(m.aiohttp.ClientSession, "post") as post:
+            resp = post.return_value.__aenter__.return_value
+            resp.status = 200
+            resp.text = AsyncMock(return_value='{"skip":true,"tasks":[]}')
+            await m.raw_request_tasks("botohub", self.u, "v4_access", False, limit=2)
+            payload = post.call_args.kwargs["json"]
+            self.assertEqual(payload["max_op"], 2)
+            self.assertTrue(payload["only_has_check"])
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1")
+        with patch.object(
+            m, "request_tasks", AsyncMock(side_effect=RuntimeError("PiarFlow HTTP 401"))
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            reply = self.chat.answer.call_args.args[0]
+            self.assertIn("ответили", reply)
+            self.assertNotIn("401", reply)
+            with patch.object(m, "is_admin", AsyncMock(return_value=True)):
+                await self.elapse()
+                await m.sponsor_flow(self.chat, self.u, False, False)
+                self.assertIn("401", self.chat.answer.call_args.args[0])
+
+    async def test_op_dashboard(self):
+        cb = SimpleNamespace(
+            data="admin:op:test",
+            from_user=message(100).from_user,
+            answer=AsyncMock(),
+            message=AsyncMock(),
+        )
+        kb = await m.admin_panel_keyboard()
+        self.assertIn(
+            cb.data, [b.callback_data for row in kb.inline_keyboard for b in row]
+        )
+        m.SETTINGS.cache.update(trafix_token="tfx_test_dummy")
+
+        async def sample(p, *args, **kwargs):
+            if p == "piarflow":
+                raise RuntimeError("PiarFlow HTTP 401: secret")
+            if p == "trafix":
+                return self.trafix_offer()
+            if p == "tgrass":
+                return {"status": "no_offers"}
+            return dict(
+                completed=False,
+                skip=False,
+                tasks=[
+                    dict(completed=False, resource_id="42", url="https://t.me/demo")
+                ],
+            )
+
+        with patch.object(m, "raw_request_tasks", side_effect=sample) as api:
+            await m.cb_admin_op_test(cb)
+            result = cb.message.answer.call_args.args[0]
+            self.assertEqual(api.await_count, 4)
+            for value in (
+                "HTTP 401",
+                "Песочница",
+                "нет новых заданий",
+                "новых заданий — 1",
+            ):
+                self.assertIn(value, result)
+            self.assertNotIn("secret", result)
+            cb.from_user = self.u
+            await m.cb_admin_op_test(cb)
+            self.assertEqual(api.await_count, 4)
+            self.assertIsNone(
+                await m.get_latest_op_session(100, "rotation", "v4_access")
+            )
+
     def trafix_offer(self, key="t1", kind="channel"):
         return dict(
             status="pending",

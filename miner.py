@@ -78,7 +78,7 @@ load_dotenv()
 import antifraud as af
 from guard import Guard, ALLOWED
 
-APP_VERSION = "5.1.1"
+APP_VERSION = "5.1.2"
 TGRASS_DEFAULT_URL = "https://tgrass.space/offers"
 TGRASS_RESET_DEFAULT_URL = "https://tgrass.space/reset_offers"
 BOTOHUB_OP_DEFAULT_URL = "https://botohub.me/get-tasks"
@@ -1042,6 +1042,20 @@ DB = Db(CONFIG.database_path)
 BALANCE_ACCRUAL_LOCK = asyncio.Lock()
 
 
+OP_KEYS = {
+    "trafix_token": "TRAFIX_BOT_KEY",
+    "piarflow_token": "PIARFLOW_TOKEN",
+    "tgrass_token": "TGRASS_TOKEN",
+    "botohub_token": "BOTOHUB_TOKEN",
+}
+
+
+def server_token(key):
+    return os.getenv(OP_KEYS[key], "").strip() or (
+        os.getenv("BOTOHUB_OP_TOKEN", "").strip() if key == "botohub_token" else ""
+    )
+
+
 class Settings:
     def __init__(self, db: Db) -> None:
         self.db = db
@@ -1057,14 +1071,10 @@ class Settings:
     async def get(self, key: str) -> str:
         if not self.loaded:
             await self.load()
-        if key == "trafix_token":
-            return self.cache.get(key) or os.getenv("TRAFIX_BOT_KEY", "").strip()
         if key in LOCKED:
             return LOCKED[key]
-        if key in ("piarflow_token", "botohub_token", "tgrass_token") and os.getenv(
-            key.upper()
-        ):
-            return os.environ[key.upper()]
+        if key in OP_KEYS:
+            return self.cache.get(key, "").strip() or server_token(key)
         return self.cache.get(key, ENV_DEFAULTS.get(key, ""))
 
     async def set(self, key: str, value: str) -> None:
@@ -1181,10 +1191,9 @@ class TgrassClient:
                 async with session.post(
                     url, json=payload, headers=headers, allow_redirects=False
                 ) as resp:
-                    text = await resp.text()
-                    data = parse_json(text)
                     if resp.status != 200:
-                        raise RuntimeError(f"Tgrass HTTP {resp.status}: {text[:300]}")
+                        raise RuntimeError(f"Tgrass HTTP {resp.status}")
+                    data = parse_json(await resp.text())
                     status = str(data.get("status", "")).lower()
                     await self.log(
                         int(tg_user.id),
@@ -1273,6 +1282,7 @@ class BotoHubOpClient:
         is_task: bool = False,
         skip: bool = False,
         extended: bool = False,
+        max_op: int | None = None,
     ) -> dict[str, Any]:
         token = (await self.settings.get("botohub_token")).strip()
         url = (await self.settings.get("botohub_url")).strip() or BOTOHUB_OP_DEFAULT_URL
@@ -1283,6 +1293,8 @@ class BotoHubOpClient:
         if extended:
             url = BOTOHUB_OP_DEFAULT_URL + "-extended"
             payload["only_has_check"] = True
+            if max_op:
+                payload["max_op"] = max_op
         if is_task:
             payload["is_task"] = True
         if skip:
@@ -1300,12 +1312,9 @@ class BotoHubOpClient:
                 async with session.post(
                     url, json=payload, headers=headers, allow_redirects=False
                 ) as resp:
-                    text = await resp.text()
-                    data = parse_json(text)
                     if resp.status != 200:
-                        raise RuntimeError(
-                            f"BotoHub OP HTTP {resp.status}: {text[:300]}"
-                        )
+                        raise RuntimeError(f"BotoHub OP HTTP {resp.status}")
+                    data = parse_json(await resp.text())
                     await self.log(int(tg_user.id), mode, True, data, None)
                     return data
         except Exception as exc:
@@ -1377,11 +1386,13 @@ class PiarFlowClient:
                     url, json=payload, headers=headers, allow_redirects=False
                 ) as resp:
                     text = await resp.text()
+                    if resp.status != 200:
+                        raise RuntimeError(f"PiarFlow HTTP {resp.status}")
+                    if len(token) > 10 and token in text:
+                        raise RuntimeError("Unexpected credential in PiarFlow response")
                     data = parse_json(text)
                     status = str(data.get("status", "")).lower()
-                    success = resp.status == 200 and status in {"ok", "register"}
-                    if resp.status != 200:
-                        raise RuntimeError(f"PiarFlow HTTP {resp.status}: {text[:300]}")
+                    success = status in {"ok", "register"}
                     await self.log(
                         user_id,
                         mode,
@@ -2369,9 +2380,12 @@ async def star_station_text(user_id: int) -> str:
     return "\n\n".join(lines)
 
 
-async def star_station_keyboard() -> InlineKeyboardMarkup:
+async def star_station_keyboard(can_upgrade=True) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     for key, module in STAR_STATION_MODULES.items():
+        if not can_upgrade:
+            rows.append([ibutton("Задания для майнинга", callback_data="op:check")])
+            break
         rows.append(
             [
                 ibutton(
@@ -5257,7 +5271,9 @@ async def ensure_user_access_message(message: Message, bot: Bot) -> bool:
         if not country_allowed:
             await message.answer(country_message)
             return False
-    if not await ensure_required_op_message(message, bot):
+    if not public_command(message) and not await ensure_required_op_message(
+        message, bot
+    ):
         return False
     return await ensure_payout_channel_message(message, bot)
 
@@ -5287,7 +5303,9 @@ async def ensure_user_access_callback(callback: CallbackQuery, bot: Bot) -> bool
         if callback.message:
             await callback.message.answer(country_message)
         return False
-    if not await ensure_required_op_callback(callback):
+    if not game_access(callback.data) and not await ensure_required_op_callback(
+        callback
+    ):
         return False
     return await ensure_payout_channel_callback(callback, bot)
 
@@ -5347,6 +5365,8 @@ async def build_op_keyboard(
     rows.append([ibutton("Проверить", callback_data=check_callback, icon="check")])
     if include_back:
         rows.append([ibutton("◁ Назад", callback_data="menu:refresh")])
+    elif check_callback == "op:check":
+        rows.append([ibutton("Главное меню", callback_data="op:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -5381,6 +5401,20 @@ LOCKED = {
     "piarflow_required_no_sponsors_access": "0",
     "economy_auto_repair_on_startup": "0",
 }
+
+
+def game_access(callback_data):
+    return callback_data in {
+        "game:sectors",
+        "game:station",
+        "game:artifacts",
+        "game:anomaly",
+        "top:menu",
+    } or (callback_data or "").startswith(("top:view:", "game:sector:"))
+
+
+def public_command(message):
+    return (message.text or "").partition(" ")[0].partition("@")[0] in {"/help", "/top"}
 
 
 async def gate_update(handler, event, data):
@@ -5490,7 +5524,22 @@ async def gate_update(handler, event, data):
             await msg.answer("Проверка пройдена.", reply_markup=ReplyKeyboardRemove())
             queue_bh_views_hi(uid, new)
             return await sponsor_flow(msg, u, False, False)
-        if row["paid"] <= now_ts() or (cb and event.data in {"gate:next", "op:check"}):
+        if row["paid"] <= now_ts():
+            if (cb and game_access(event.data)) or (not cb and public_command(msg)):
+                if await GUARD.eligible(uid, paid=False):
+                    return await handler(event, data)
+                return await msg.answer("Повторите вход через /start.")
+            if (cb and event.data in {"menu:refresh", "op:menu"}) or (
+                not cb and msg.text == "/menu"
+            ):
+                if cb:
+                    await event.answer()
+                return await show_idle_menu(
+                    msg, uid, "Откройте задания для запуска начислений."
+                )
+        if row["paid"] <= now_ts() or (
+            cb and event.data in {"gate:next", "op:check", "op:menu"}
+        ):
             if cb:
                 await event.answer()
             if row["paid"] > now_ts():
@@ -5504,7 +5553,10 @@ async def gate_update(handler, event, data):
 
 
 async def show_verified(msg, uid):
-    await msg.answer("Доступ открыт.", reply_markup=await back_to_menu_keyboard())
+    await msg.answer(
+        await main_menu_text(msg.bot, uid),
+        reply_markup=await main_menu_keyboard(msg.bot, uid),
+    )
 
 
 async def ensure_payout_channel_message_for_id(msg, uid):
@@ -5634,7 +5686,7 @@ async def raw_request_tasks(p, u, mode, boost, links=None, limit=None, session_i
         return await PIARFLOW.get_sponsors(u, u.id, mode=mode, max_sponsors=limit)
     if p == "botohub":
         return await BOTOHUB_OP.get_tasks(
-            u, mode=mode, is_task=boost, extended=not boost
+            u, mode=mode, is_task=boost, extended=not boost, max_op=limit
         )
     if p == "tgrass":
         if (
@@ -5704,8 +5756,8 @@ async def block_flag(uid):
         await c.commit()
 
 
-async def show_idle_menu(msg, uid):
-    """Read-only view. Never issue an access grant or run mining handlers."""
+async def show_idle_menu(msg, uid, notice="Сейчас нет доступных заданий.", details=""):
+    """Gameplay is separate from the confirmed earning interval."""
     if not await GUARD.eligible(uid, paid=False):
         return await msg.answer("Повторите вход через /start.")
     if not await ensure_payout_channel_message_for_id(msg, uid):
@@ -5722,10 +5774,25 @@ async def show_idle_menu(msg, uid):
         f"Баланс — <b>{format_amount(user['balance'])}</b> {currency}\n"
         f"В заявках — <b>{format_amount(user['held_balance'])}</b> {currency}\n"
         f"Активных рефералов — <b>{active}</b>\n\n"
-        "Сейчас нет доступных заданий. Майнинг на паузе. "
-        "Когда появятся задания, выполните их и нажмите «Проверить», чтобы запустить майнинг."
+        f"{h(notice)}\nМайнинг на паузе. Можно запустить экспедицию. "
+        "Звёзды начнут начисляться только после подтверждения заданий."
     )
-    buttons = [[ibutton("Проверить задания", callback_data="op:check", icon="loading")]]
+    buttons = [
+        [ibutton("Задания для майнинга", callback_data="op:check", icon="loading")],
+        [ibutton("Карта секторов", callback_data="game:sectors", icon="apps")],
+        [
+            ibutton("Станция", callback_data="game:station"),
+            ibutton("Артефакты", callback_data="game:artifacts"),
+        ],
+        [
+            ibutton("Аномалия", callback_data="game:anomaly"),
+            ibutton("Топ пользователей", callback_data="top:menu"),
+        ],
+    ]
+    if await is_admin(uid):
+        if details:
+            text += "\n\n<b>Диагностика ОП</b>\n" + h(details)
+        buttons.append([ibutton("Админ-панель", callback_data="admin:home")])
     link = await referral_link(msg.bot, uid)
     if link:
         text += f"\n\nВаша ссылка для приглашения\n<code>{h(link)}</code>"
@@ -5741,6 +5808,12 @@ async def show_idle_menu(msg, uid):
     return await msg.answer(
         text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
+
+
+class TrafixHTTPError(RuntimeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"Trafix HTTP {status}")
 
 
 _trafix_retry = 0.0
@@ -5789,10 +5862,10 @@ async def trafix_request(uid, limit=None, session_id=None):
                         raise RuntimeError("Trafix cooldown")
                     if session_id and response.status in (404, 410):
                         return {"status": "session_expired"}
-                    if response.status >= 500:
+                    if response.status >= 500 and session_id and not attempt:
                         raise aiohttp.ClientError()
                     if response.status != 200:
-                        raise RuntimeError("Trafix rejected")
+                        raise TrafixHTTPError(response.status)
                     data = await response.json()
                     if not isinstance(data, dict):
                         raise RuntimeError("Invalid response")
@@ -5863,6 +5936,94 @@ async def show_batch(msg, batch, notice=""):
     )
 
 
+def op_problem(exc):
+    if isinstance(exc, TimeoutError):
+        return "тайм-аут"
+    if isinstance(exc, TrafixHTTPError):
+        return f"HTTP {exc.status}"
+    if isinstance(exc, aiohttp.ClientError):
+        return "ошибка соединения или формата ответа"
+    code = re.search(r"HTTP (\d{3})", str(exc))
+    if code:
+        return "HTTP " + code[1]
+    if str(exc) == "Trafix cooldown":
+        return "HTTP 429"
+    return "ошибка API"
+
+
+def empty_reason(name, data):
+    if (
+        data.get("error")
+        or data.get("ok") is False
+        or data.get("success") is False
+        or data.get("status") in {"error", "failed", "blocked"}
+    ):
+        return "ошибка API"
+    if (
+        data.get("status") in {"completed", "no_offers"}
+        or data.get("skip") is True
+        or data.get("completed") is True
+    ):
+        return "нет новых заданий"
+    field = {
+        "piarflow": "sponsors",
+        "trafix": "sponsors",
+        "tgrass": "offers",
+        "botohub": "tasks",
+    }[name]
+    rows = data.get(field)
+    if rows == []:
+        return "пустой список"
+    if isinstance(rows, list) and rows:
+        if name == "piarflow" and all(isinstance(x, dict) for x in rows):
+            pending = [x for x in rows if x.get("status") == "unsubscribed"]
+            if not pending and all(x.get("status") == "subscribed" for x in rows):
+                return "все подписки уже выполнены"
+            if pending and all(x.get("price") == 0 for x in pending):
+                return "только задания с нулевой ценой"
+            if issued(name, data, False):
+                return "задания уже засчитаны"
+        return f"получено {len(rows)}, нет новых оплачиваемых заданий с проверкой"
+    return "неожиданный формат ответа"
+
+
+async def select_piarflow(uid, data, limit):
+    # PiarFlow accepts a list of links on check, so a repeat need not drop the entire batch.
+    selected = []
+    async with await DB.connect() as c:
+        candidates = (data.get("sponsors") or [])[:50]
+        urls = [
+            x.get("link")
+            for x in candidates
+            if isinstance(x, dict) and isinstance(x.get("link"), str)
+        ]
+        if not urls:
+            return dict(data, sponsors=[])
+        used = {
+            row["link"]
+            for row in await c.execute_fetchall(
+                "SELECT link FROM receipts WHERE uid=? AND link IN ("
+                + ",".join("?" for _ in urls)
+                + ")",
+                (uid, *urls),
+            )
+        }
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        one = dict(data, sponsors=[item])
+        links = list(issued("piarflow", one, False))
+        if (
+            links
+            and links[0] not in [x["link"] for x in selected]
+            and links[0] not in used
+        ):
+            selected.append(item)
+        if len(selected) >= limit:
+            break
+    return dict(data, sponsors=selected)
+
+
 async def collect_rotation(msg, u):
     uid = u.id
     target = await rotation_limit()
@@ -5884,6 +6045,14 @@ async def collect_rotation(msg, u):
         ["piarflow"] if (await SETTINGS.get("piarflow_token")).strip() else []
     ) + others
     parts = []
+    diagnostics = {
+        p: "нет ключа"
+        for p in ("piarflow", "trafix", "tgrass", "botohub")
+        if p not in order
+    }
+    if not await SETTINGS.enabled("trafix_enabled", True):
+        diagnostics["trafix"] = "выключен"
+    failed = False
     for index, name in enumerate(order):
         used = batch_links(parts)
         remaining = target - len(used)
@@ -5907,11 +6076,24 @@ async def collect_rotation(msg, u):
                     await piarflow_register_text(),
                     reply_markup=await piarflow_register_keyboard("op:check", data),
                 )
+            original = data
+            if name == "piarflow":
+                data = await select_piarflow(uid, data, remaining)
             links = list(issued(name, data, False))
-            if not links or set(used).intersection(links) or len(links) > remaining:
+            if not links:
+                diagnostics[name] = empty_reason(name, original)
+                failed |= diagnostics[name] in {
+                    "ошибка API",
+                    "неожиданный формат ответа",
+                }
+                continue
+            if set(used).intersection(links) or len(links) > remaining:
+                diagnostics[name] = "дубликат или превышен лимит"
                 continue
             if await already_used(uid, receipt_keys(name, data, False)):
+                diagnostics[name] = "задание уже засчитано"
                 continue
+            diagnostics[name] = f"выдано {len(links)}"
             ttl = await session_ttl(name)
             if name == "trafix":
                 ttl = min(ttl, data["expires_in"])
@@ -5925,12 +6107,22 @@ async def collect_rotation(msg, u):
             AttributeError,
             KeyError,
         ) as exc:
-            logger.warning("Rotation %s: %s", name, type(exc).__name__)
+            failed = True
+            diagnostics[name] = op_problem(exc)
+            logger.warning("Rotation %s: %s", name, diagnostics[name])
+    details = "\n".join(f"{p} — {reason}" for p, reason in diagnostics.items())
     if not parts:
-        return await show_idle_menu(msg, uid)
+        notice = (
+            "Не все сервисы заданий ответили. Повторите поиск позже."
+            if failed or not order
+            else "Сейчас нет новых оплачиваемых заданий."
+        )
+        return await show_idle_menu(msg, uid, notice, details)
     batch = dict(parts=parts, bot=CONFIG.bot_token.split(":")[0], target=target)
     await save_op_session(uid, "rotation", "v4_access", batch_links(parts), batch)
-    return await show_batch(msg, batch)
+    return await show_batch(
+        msg, batch, h(details) + "\n\n" if await is_admin(uid) else ""
+    )
 
 
 async def store_batch(sid, batch):
@@ -5949,7 +6141,9 @@ async def check_rotation(msg, u, session, checking):
 
     async def close(reason):
         await finish_op_session(sid, reason, batch)
-        return await show_idle_menu(msg, uid)
+        return await show_idle_menu(
+            msg, uid, "Список устарел или не был засчитан. Запросите новые задания."
+        )
 
     state = await GUARD.state(uid)
     if (
@@ -5979,13 +6173,37 @@ async def check_rotation(msg, u, session, checking):
                 )
         except (RuntimeError, TimeoutError, aiohttp.ClientError, ValueError):
             return await show_batch(
-                msg, batch, "Сервис временно недоступен. Повторите проверку позже.\n"
+                msg,
+                batch,
+                f"{h(name)} временно недоступен. Повторите проверку позже.\n",
             )
         if denied(result):
             await block_flag(uid)
             return await msg.answer(
                 "Партнёр ограничил доступ. Повторите вход через сутки."
             )
+        if name == "piarflow" and clean(result):
+            rows = result.get("sponsors") or []
+            refused = {
+                x.get("link")
+                for x in rows
+                if isinstance(x, dict) and x.get("status") == "not_counted"
+            }
+            if refused:
+                if any(
+                    x.get("reason") == "block_twink"
+                    for x in rows
+                    if isinstance(x, dict)
+                ):
+                    return await close("unpaid")
+                keep = [x for x in offer["sponsors"] if x["link"] not in refused]
+                if not keep:
+                    return await close("unpaid")
+                offer["sponsors"] = keep
+                links = list(issued(name, offer, False))
+                result = dict(
+                    result, sponsors=[x for x in rows if x.get("link") not in refused]
+                )
         if name == "trafix":
             if result.get("sandbox"):
                 return await close("sandbox")
@@ -6347,6 +6565,8 @@ async def cb_game_sector_start(callback: CallbackQuery, bot: Bot) -> None:
         return
     ok, message = await start_star_sector(callback.from_user.id, sector_key)
     prefix = "<b>Экспедиция запущена</b>" if ok else "<b>Экспедиция не запущена</b>"
+    if not await GUARD.eligible(callback.from_user.id):
+        prefix += "\nНачисления на паузе до подтверждения заданий."
     text = f"{prefix}\n\n{h(message)}\n\n" + await star_sectors_text(
         callback.from_user.id
     )
@@ -6366,7 +6586,7 @@ async def cb_game_station(callback: CallbackQuery, bot: Bot) -> None:
     await edit_or_answer_callback(
         callback,
         await star_station_text(callback.from_user.id),
-        await star_station_keyboard(),
+        await star_station_keyboard(await GUARD.eligible(callback.from_user.id)),
     )
     queue_bh_views_ad(callback.from_user.id)
 
@@ -7141,6 +7361,7 @@ async def admin_panel_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="ОП / Views", callback_data="admin:tgrass"),
             ],
             [trafix_button()],
+            [op_test_button()],
             [
                 InlineKeyboardButton(text="Страны", callback_data="admin:countries"),
                 InlineKeyboardButton(
@@ -8346,6 +8567,9 @@ def all_grouped_setting_keys() -> set[str]:
 
 async def shown_setting_value(key: str) -> str:
     value = await SETTINGS.get(key)
+    if key in OP_KEYS and value:
+        source = "из админки" if SETTINGS.cache.get(key, "").strip() else "из bot.env"
+        return f"{mask_secret(value)} · {source}"
     if "token" in key:
         return mask_secret(value)
     if key in BOOLEAN_SETTING_KEYS:
@@ -8407,6 +8631,94 @@ async def settings_text() -> str:
         "флагов 1/0 откройте нужный раздел.</blockquote>"
     )
     return "\n".join(lines)
+
+
+def trafix_test_button():
+    return InlineKeyboardButton(text="Тест Trafix", callback_data="admin:trafix:test")
+
+
+def trafix_report(data):
+    status = data.get("status")
+    if denied(data):
+        return "Trafix ограничил выдачу для этого аккаунта."
+    if data.get("ok", True) is not True or data.get("error"):
+        return "Trafix вернул ошибку. Проверьте ключ и настройки площадки."
+    if status in ("no_offers", "completed"):
+        return f"Ответ <code>{status}</code>. Для вашего аккаунта новых заданий нет."
+    if not issued("trafix", data, False):
+        return "Нет корректного списка заданий. Проверьте настройки площадки."
+    rows = [x for x in data["sponsors"] if not x["completed"]]
+    tasks = [x for x in rows if x.get("type") != "register"]
+    lines = [f"Ответ <code>pending</code>. Получено заданий — <b>{len(tasks)}</b>."]
+    if len(tasks) != len(rows):
+        lines.append(
+            "Также требуется регистрация в Trafix."
+            if tasks
+            else "Доступна только регистрация в Trafix."
+        )
+    for i, x in enumerate(tasks[:10], 1):
+        title = str(x.get("title") or x.get("type") or "Задание")[:90]
+        lines.append(f"{i}. {h(title)}")
+    lines.append(f"Срок сессии — {data['expires_in']} сек.")
+    return "\n".join(lines)
+
+
+@router.callback_query(F.data == "admin:trafix:test")
+async def cb_admin_trafix_test(callback: CallbackQuery):
+    uid = callback.from_user.id
+    if not await is_admin(uid):
+        return
+    key = await SETTINGS.get("trafix_token")
+    if not key:
+        return await callback.answer(
+            "Сначала укажите ключ в /admin → Trafix.", show_alert=True
+        )
+    await callback.answer("Запрашиваю задания Trafix…")
+    mode = (
+        "Песочница · имитация выдачи"
+        if key.startswith("tfx_test_")
+        else "Рабочий запрос для вашего Telegram ID"
+    )
+    async with GUARD.locks[uid % 256]:
+        try:
+            session = await get_latest_op_session(uid, "rotation", "v4_access")
+            if session and any(
+                p["name"] == "trafix" and "check" not in p and p["until"] > now_ts()
+                for p in json.loads(session["response_json"])["parts"]
+            ):
+                report = "У вас уже есть активные задания Trafix. Завершите их через /start, чтобы тест не заменил текущую сессию."
+            elif time.monotonic() < _trafix_retry:
+                report = "Ограничение запросов Trafix. Повторите позже."
+            else:
+                report = trafix_report(
+                    await trafix_request(uid, await rotation_limit())
+                )
+        except TrafixHTTPError as exc:
+            if exc.status in (401, 403):
+                report = f"HTTP {exc.status}. Доступ отклонён. Проверьте ключ и права площадки."
+            else:
+                report = f"Trafix вернул HTTP {exc.status}. Повторите позже."
+        except TimeoutError:
+            report = "Trafix не ответил вовремя. Повторите позже."
+        except (
+            aiohttp.ClientError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+        ):
+            report = (
+                "Лимит запросов Trafix (HTTP 429). Повторите позже."
+                if time.monotonic() < _trafix_retry
+                else "Не удалось получить корректный ответ Trafix. Повторите позже."
+            )
+    await callback.message.answer(
+        f"<b>Тест Trafix</b>\n{mode}\n{await trafix_status()}\n\n{report}\n\nТест не начисляет наград.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[trafix_test_button(), trafix_button()]]
+        ),
+    )
 
 
 def trafix_button():
@@ -8490,8 +8802,10 @@ async def settings_category_keyboard(category: str) -> InlineKeyboardMarkup:
     meta = SETTING_CATEGORIES[category]
     rows: list[list[InlineKeyboardButton]] = []
     if category == "op":
+        rows.append([op_test_button()])
         rows.append([trafix_button()])
     if category == "trafix":
+        rows.append([trafix_test_button()])
         enabled = await SETTINGS.enabled("trafix_enabled", True)
         rows.append(
             [
@@ -8571,6 +8885,15 @@ async def settings_category_keyboard(category: str) -> InlineKeyboardMarkup:
 async def setting_edit_keyboard(key: str) -> InlineKeyboardMarkup:
     category = setting_category_for_key(key)
     rows: list[list[InlineKeyboardButton]] = []
+    if key in OP_KEYS and SETTINGS.cache.get(key) and server_token(key):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="Вернуть ключ из bot.env",
+                    callback_data=f"admin:setvalue:{key}:empty",
+                )
+            ]
+        )
     if key in BOOLEAN_SETTING_KEYS:
         rows.append(
             [
@@ -8674,7 +8997,7 @@ async def cb_admin_setvalue_setting(callback: CallbackQuery) -> None:
     if key not in EDITABLE_SETTINGS:
         await callback.answer("Настройка не найдена", show_alert=True)
         return
-    if key == "trafix_token" and raw_value != "empty":
+    if key in OP_KEYS and raw_value != "empty":
         return await callback.answer("Используйте кнопку ввода ключа.", show_alert=True)
     value = "" if raw_value == "empty" else raw_value
     if key in {"op_provider", "op_fallback_provider"}:
@@ -8709,9 +9032,9 @@ async def cb_admin_set(callback: CallbackQuery, state: FSMContext) -> None:
     current = await SETTINGS.get(key)
     shown = mask_secret(current) if "token" in key else current
     hints: list[str] = []
-    if key == "trafix_token":
+    if key in OP_KEYS:
         hints.append(
-            "Нужен ключ бота Trafix. Он сохранится в базе. Бот попробует удалить сообщение с ключом сразу после получения."
+            "Ключ сохранится в базе и заменит ключ из bot.env для запросов. Бот попробует удалить сообщение с ключом сразу после получения."
         )
     if key in BOOLEAN_SETTING_KEYS:
         hints.append("Можно отправить: 1 или 0. Также доступны быстрые кнопки ниже.")
@@ -8742,16 +9065,17 @@ async def admin_set_setting_value(message: Message, state: FSMContext) -> None:
         await message.answer("Настройка не найдена.")
         return
     value = (message.text or "").strip()
-    if key == "trafix_token":
+    if key in OP_KEYS:
         try:
             await message.delete()
         except TelegramAPIError:
             await message.answer(
                 "Не удалось удалить сообщение с ключом. Удалите его вручную."
             )
-        if not re.fullmatch(r"[A-Za-z0-9._~+/=:@-]{1,512}", value):
+        value = re.sub(r"(?i)^Bearer\s+", "", value).strip()
+        if not re.fullmatch(r"[!-~]{1,1024}", value) or value.lower() == "bearer":
             return await message.answer(
-                "Отправьте только ключ бота Trafix без пробелов или /cancel."
+                "Отправьте только API-ключ без пробелов или /cancel."
             )
     if key in {
         "base_speed_per_hour",
@@ -8813,6 +9137,8 @@ async def admin_set_setting_value(message: Message, state: FSMContext) -> None:
     await log_action(message.from_user.id, "set_setting", {"key": key})
     await state.clear()
     saved_text = f"Настройка <b>{h(EDITABLE_SETTINGS[key])}</b> сохранена."
+    if key in OP_KEYS and key != "trafix_token":
+        saved_text += f"\nАктивный ключ — <code>{h(await shown_setting_value(key))}</code>. Перезапуск не нужен."
     if category == "trafix":
         saved_text += "\n\n" + await settings_category_text(category)
     if category in SETTING_CATEGORIES:
@@ -9497,6 +9823,7 @@ async def cb_admin_tgrass(callback: CallbackQuery) -> None:
                     text="Тест BotoHub ОП",
                     callback_data="admin:botohub:test",
                 ),
+                trafix_test_button(),
             ],
             [
                 InlineKeyboardButton(
@@ -9504,6 +9831,7 @@ async def cb_admin_tgrass(callback: CallbackQuery) -> None:
                     callback_data="admin:tgrass:views_test",
                 ),
             ],
+            [op_test_button()],
             [trafix_button()],
             [
                 InlineKeyboardButton(
@@ -9535,60 +9863,116 @@ async def cb_admin_op_provider(callback: CallbackQuery) -> None:
     await cb_admin_tgrass(callback)
 
 
-@router.callback_query(F.data == "admin:tgrass:test")
-async def cb_admin_tgrass_test(callback: CallbackQuery) -> None:
-    if not await is_admin(callback.from_user.id):
+def op_test_button():
+    return InlineKeyboardButton(
+        text="Проверить все сервисы ОП", callback_data="admin:op:test"
+    )
+
+
+@router.callback_query(
+    F.data.in_(
+        {
+            "admin:op:test",
+            "admin:tgrass:test",
+            "admin:botohub:test",
+            "admin:piarflow:test",
+        }
+    )
+)
+async def cb_admin_op_test(callback: CallbackQuery):
+    user = callback.from_user
+    if not await is_admin(user.id):
         return
-    await callback.answer("Проверяю Tgrass...")
-    try:
-        data = await TGRASS.get_offers(callback.from_user, mode="tgrass_admin_test")
-        text = (
-            "<b>Тест Tgrass успешен</b>\n\n"
-            f"<code>{h(json.dumps(data, ensure_ascii=False, indent=2))}</code>"
-        )
-    except Exception as exc:
-        text = f"<b>Ошибка Tgrass</b>\n\n<code>{h(exc)}</code>"
-    await callback.message.answer(text, reply_markup=await admin_back_keyboard())
+    await callback.answer("Проверяю выдачу заданий…")
+    target = callback.data.split(":")[1]
+    names = {
+        "piarflow": "PiarFlow",
+        "trafix": "Trafix",
+        "tgrass": "Tgrass",
+        "botohub": "BotoHub",
+    }
+    limit = await rotation_limit()
+    auto = await SETTINGS.enabled("op_rotation", True)
+    lines = [
+        "<b>Проверка сервисов ОП</b>",
+        f"Автодобор {'включён' if auto else 'выключен'} · лимит {limit}",
+        "Прямой запрос для вашего Telegram ID. Без начислений.",
+    ]
+    async with GUARD.locks[user.id % 256]:
+        async with await DB.connect() as c:
+            pending = await c.execute_fetchall(
+                "SELECT provider,response_json,created_at FROM op_sessions WHERE user_id=? AND status='pending' AND created_at>=unixepoch()-1800",
+                (user.id,),
+            )
+        busy = set()
+        for row in pending:
+            if row["provider"] == "rotation":
+                busy.update(
+                    p["name"]
+                    for p in json.loads(row["response_json"])["parts"]
+                    if "check" not in p and p["until"] > now_ts()
+                )
+            elif row["created_at"] + await session_ttl(row["provider"]) > now_ts():
+                busy.add(row["provider"])
 
+        async def probe(p):
+            key = await SETTINGS.get(p + "_token")
+            if not key:
+                return "нет ключа"
+            if p in busy:
+                return "есть активная сессия, повторный запрос пропущен"
+            if p == "trafix" and not await SETTINGS.enabled("trafix_enabled", True):
+                return "выключен в настройках"
+            try:
+                async with asyncio.timeout(9):
+                    data = await raw_request_tasks(
+                        p, user, "admin_test", False, limit=limit
+                    )
+                if denied(data):
+                    return "ограничение партнёра"
+                if p == "piarflow" and data.get("status") == "register":
+                    return "нужна регистрация"
+                if p == "trafix":
+                    return (
+                        "Песочница. " if key.startswith("tfx_test_") else ""
+                    ) + trafix_report(data)
+                if p == "piarflow":
+                    filtered = await select_piarflow(user.id, data, limit)
+                else:
+                    filtered = data
+                links = issued(p, filtered, False)
+                if not links:
+                    return empty_reason(p, data)
+                if await already_used(user.id, receipt_keys(p, filtered, False)):
+                    return "список содержит ранее засчитанные задания"
+                return f"новых заданий — {len(links)}"
+            except Exception as exc:
+                return op_problem(exc)
 
-@router.callback_query(F.data == "admin:botohub:test")
-async def cb_admin_botohub_test(callback: CallbackQuery) -> None:
-    if not await is_admin(callback.from_user.id):
-        return
-    await callback.answer("Проверяю BotoHub ОП...")
-    try:
-        data = await BOTOHUB_OP.get_tasks(
-            callback.from_user,
-            mode="botohub_admin_test",
-            extended=True,
-        )
-        text = (
-            "<b>Тест BotoHub ОП успешен</b>\n\n"
-            f"<code>{h(json.dumps(data, ensure_ascii=False, indent=2))}</code>"
-        )
-    except Exception as exc:
-        text = f"<b>Ошибка BotoHub ОП</b>\n\n<code>{h(exc)}</code>"
-    await callback.message.answer(text, reply_markup=await admin_back_keyboard())
-
-
-@router.callback_query(F.data == "admin:piarflow:test")
-async def cb_admin_piarflow_test(callback: CallbackQuery) -> None:
-    if not await is_admin(callback.from_user.id):
-        return
-    await callback.answer("Проверяю PiarFlow...")
-    try:
-        data = await PIARFLOW.get_sponsors(
-            callback.from_user,
-            callback.message.chat.id,
-            mode="piarflow_admin_test",
-        )
-        text = (
-            "<b>Тест PiarFlow успешен</b>\n\n"
-            f"<code>{h(json.dumps(data, ensure_ascii=False, indent=2))}</code>"
-        )
-    except Exception as exc:
-        text = f"<b>Ошибка PiarFlow</b>\n\n<code>{h(exc)}</code>"
-    await callback.message.answer(text, reply_markup=await admin_back_keyboard())
+        selected = [p for p in names if target == "op" or target == p]
+        reports = await asyncio.gather(*(probe(p) for p in selected))
+        for p, report in zip(selected, reports):
+            source = await shown_setting_value(p + "_token")
+            lines.append(f"<b>{names[p]}</b> · {h(source)}\n{report}")
+    await callback.message.answer(
+        "\n\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [op_test_button()],
+                [
+                    InlineKeyboardButton(
+                        text="Настройки ОП", callback_data="admin:settings:op"
+                    ),
+                    trafix_button(),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="◁ Админ-панель", callback_data="admin:home"
+                    )
+                ],
+            ]
+        ),
+    )
 
 
 @router.callback_query(
