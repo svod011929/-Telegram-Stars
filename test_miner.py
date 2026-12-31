@@ -117,6 +117,101 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 0,
             )
 
+    async def test_trafix_admin_navigation(self):
+        admin = SimpleNamespace(
+            from_user=message(100).from_user,
+            answer=AsyncMock(),
+            message=AsyncMock(),
+            data="admin:settings:trafix",
+        )
+        await m.cb_admin_tgrass(admin)
+        for kb in (
+            await m.admin_panel_keyboard(),
+            await m.settings_keyboard(),
+            await m.settings_category_keyboard("op"),
+            admin.message.edit_text.call_args.kwargs["reply_markup"],
+        ):
+            self.assertTrue(
+                any(
+                    b.text == "Trafix" and b.callback_data == admin.data
+                    for row in kb.inline_keyboard
+                    for b in row
+                )
+            )
+        await m.cb_admin_settings_category(admin)
+        kb = admin.message.edit_text.call_args.kwargs["reply_markup"]
+        self.assertIn(
+            "admin:set:trafix_token",
+            [b.callback_data for row in kb.inline_keyboard for b in row],
+        )
+        admin.from_user = self.u
+        admin.message.reset_mock()
+        await m.cb_admin_settings_category(admin)
+        admin.message.edit_text.assert_not_awaited()
+
+    async def test_trafix_admin_key(self):
+        state = AsyncMock()
+        state.get_data.return_value = {"setting_key": "trafix_token"}
+        secret = "demo_new_secret_1234"
+        msg = SimpleNamespace(
+            from_user=message(100).from_user,
+            text=secret,
+            delete=AsyncMock(),
+            answer=AsyncMock(),
+        )
+        with patch.dict(os.environ, TRAFIX_BOT_KEY="demo_old_secret_4567"):
+            self.assertIn("bot.env", await m.trafix_status())
+            await m.admin_set_setting_value(msg, state)
+            msg.delete.assert_awaited_once()
+            self.assertNotIn(secret, str(msg.answer.call_args))
+            await m.SETTINGS.load()
+            self.assertIn("из админки", await m.trafix_status())
+            self.assertNotIn(secret, await m.settings_category_text("trafix"))
+            async with await m.DB.connect() as c:
+                rows = await c.execute_fetchall("SELECT payload FROM action_logs")
+                self.assertNotIn(secret, str([r["payload"] for r in rows]))
+            with patch.object(m.aiohttp.ClientSession, "post") as post:
+                resp = post.return_value.__aenter__.return_value
+                resp.status = 200
+                resp.json = AsyncMock(return_value=self.trafix_offer())
+                await m.trafix_request(11, 2)
+                self.assertEqual(
+                    post.call_args.kwargs["headers"]["Authorization"],
+                    "Bearer " + secret,
+                )
+            cb = SimpleNamespace(
+                from_user=msg.from_user,
+                data="admin:setvalue:trafix_token:empty",
+                answer=AsyncMock(),
+                message=AsyncMock(),
+            )
+            await m.cb_admin_setvalue_setting(cb)
+            self.assertEqual(
+                await m.SETTINGS.get("trafix_token"), "demo_old_secret_4567"
+            )
+
+    async def test_trafix_disabled(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1", trafix_token="dummy")
+        cb = SimpleNamespace(
+            from_user=message(100).from_user,
+            data="admin:toggle:trafix_enabled:0",
+            answer=AsyncMock(),
+            message=AsyncMock(),
+        )
+        await m.cb_admin_toggle_setting(cb)
+        self.assertIn("выключен", await m.trafix_status())
+        with patch.object(
+            m, "request_tasks", AsyncMock(return_value=dict(status="no_offers"))
+        ) as req:
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            self.assertNotIn("trafix", [args.args[0] for args in req.await_args_list])
+            cb.data = "admin:toggle:trafix_enabled:1"
+            await m.cb_admin_toggle_setting(cb)
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            self.assertIn("trafix", [args.args[0] for args in req.await_args_list])
+
     def trafix_offer(self, key="t1", kind="channel"):
         return dict(
             status="pending",

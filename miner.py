@@ -78,7 +78,7 @@ load_dotenv()
 import antifraud as af
 from guard import Guard, ALLOWED
 
-APP_VERSION = "5.1"
+APP_VERSION = "5.1.1"
 TGRASS_DEFAULT_URL = "https://tgrass.space/offers"
 TGRASS_RESET_DEFAULT_URL = "https://tgrass.space/reset_offers"
 BOTOHUB_OP_DEFAULT_URL = "https://botohub.me/get-tasks"
@@ -145,6 +145,7 @@ ENV_DEFAULTS: dict[str, str] = {
         "BOTOHUB_BOOST_NO_SPONSORS_ACCESS", "0"
     ),
     "botohub_bind_ttl_seconds": os.getenv("BOTOHUB_BIND_TTL_SECONDS", "180"),
+    "trafix_enabled": "1",
     "op_rotation": os.getenv("OP_ROTATION", "1"),
     "op_rotation_limit": os.getenv("OP_ROTATION_LIMIT", "5"),
     "op_provider": os.getenv("OP_PROVIDER", "piarflow"),
@@ -313,6 +314,8 @@ EDITABLE_SETTINGS: dict[str, str] = {
     "botohub_required_no_sponsors_access": "BotoHub: пускать без спонсоров: 1/0",
     "botohub_boost_no_sponsors_access": "BotoHub: буст без спонсоров: 1/0",
     "botohub_bind_ttl_seconds": "BotoHub: время привязки заданий, сек.",
+    "trafix_token": "Trafix · задать или заменить ключ",
+    "trafix_enabled": "Trafix · участие в автодоборе",
     "op_rotation": "Автодобор заданий ОП",
     "op_rotation_limit": "Всего заданий ОП (1–10)",
     "op_provider": "Буст и ручной режим ОП: tgrass / piarflow / botohub",
@@ -470,6 +473,11 @@ SETTING_CATEGORIES: dict[str, dict[str, Any]] = {
             "payout_channel_title",
         ],
     },
+    "trafix": {
+        "title": "Trafix",
+        "description": "Обязательная подписка после PiarFlow. Для буста Trafix не используется.",
+        "keys": ["trafix_token", "trafix_enabled"],
+    },
     "op": {
         "title": "ОП: PiarFlow / Trafix / Tgrass / BotoHub",
         "description": "Если заданий нет, меню доступно без начислений и буста.",
@@ -586,6 +594,7 @@ SETTING_CATEGORIES: dict[str, dict[str, Any]] = {
 }
 
 BOOLEAN_SETTING_KEYS: set[str] = {
+    "trafix_enabled",
     "op_rotation",
     "tgrass_reset_before_boost",
     "botohub_required_no_sponsors_access",
@@ -1048,6 +1057,8 @@ class Settings:
     async def get(self, key: str) -> str:
         if not self.loaded:
             await self.load()
+        if key == "trafix_token":
+            return self.cache.get(key) or os.getenv("TRAFIX_BOT_KEY", "").strip()
         if key in LOCKED:
             return LOCKED[key]
         if key in ("piarflow_token", "botohub_token", "tgrass_token") and os.getenv(
@@ -5405,6 +5416,12 @@ async def gate_update(handler, event, data):
             )
         )
     ):
+        if (
+            cb
+            and data.get("raw_state") == AdminStates.set_setting.state
+            and data.get("state")
+        ):
+            await data["state"].clear()
         return await handler(event, data)
     async with GUARD.locks[uid % 256]:
         if await user_is_banned(uid):
@@ -5731,7 +5748,7 @@ _trafix_retry = 0.0
 
 async def trafix_request(uid, limit=None, session_id=None):
     global _trafix_retry
-    key = os.getenv("TRAFIX_BOT_KEY", "").strip()
+    key = await SETTINGS.get("trafix_token")
     if not key or time.monotonic() < _trafix_retry:
         raise RuntimeError("Trafix unavailable")
     headers = {"Authorization": "Bearer " + key}
@@ -5851,11 +5868,9 @@ async def collect_rotation(msg, u):
     target = await rotation_limit()
     others = []
     for name in ("trafix", "tgrass", "botohub"):
-        if (
-            os.getenv("TRAFIX_BOT_KEY", "").strip()
-            if name == "trafix"
-            else (await SETTINGS.get(name + "_token")).strip()
-        ):
+        if name == "trafix" and not await SETTINGS.enabled("trafix_enabled", True):
+            continue
+        if (await SETTINGS.get(name + "_token")).strip():
             others.append(name)
     if others:
         async with await DB.connect() as c:
@@ -7125,6 +7140,7 @@ async def admin_panel_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="Рассылка", callback_data="admin:broadcast"),
                 InlineKeyboardButton(text="ОП / Views", callback_data="admin:tgrass"),
             ],
+            [trafix_button()],
             [
                 InlineKeyboardButton(text="Страны", callback_data="admin:countries"),
                 InlineKeyboardButton(
@@ -8393,10 +8409,31 @@ async def settings_text() -> str:
     return "\n".join(lines)
 
 
+def trafix_button():
+    return InlineKeyboardButton(text="Trafix", callback_data="admin:settings:trafix")
+
+
+async def trafix_status():
+    token = await SETTINGS.get("trafix_token")
+    if not token:
+        return "ключ не задан"
+    source = "из админки" if SETTINGS.cache.get("trafix_token") else "из bot.env"
+    if not await SETTINGS.enabled("trafix_enabled", True):
+        return "выключен · ключ " + source
+    if not await SETTINGS.enabled("op_rotation", True):
+        return "автодобор ОП выключен · ключ " + source
+    if token.startswith("tfx_test_"):
+        return "тестовый ключ " + source + " · без начислений"
+    return "включён · ключ " + source
+
+
 async def settings_keyboard() -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     current_row: list[InlineKeyboardButton] = []
+    rows.append([trafix_button()])
     for slug, meta in SETTING_CATEGORIES.items():
+        if slug == "trafix":
+            continue
         current_row.append(
             InlineKeyboardButton(
                 text=f"{meta['title']} ({len(meta['keys'])})",
@@ -8418,6 +8455,16 @@ async def settings_keyboard() -> InlineKeyboardMarkup:
 
 async def settings_category_text(category: str) -> str:
     meta = SETTING_CATEGORIES[category]
+    if category == "trafix":
+        return (
+            "<b>Trafix · обязательная подписка</b>\n\n"
+            f"Состояние — {await trafix_status()}\n"
+            f"Ключ — <code>{h(await shown_setting_value('trafix_token'))}</code>\n\n"
+            "PiarFlow выдаёт задания первым. Trafix участвует в доборе вместе с Tgrass и BotoHub. "
+            "Отключение действует на новые списки заданий.\n\n"
+            "Ключ из админки хранится в базе и имеет приоритет над bot.env. "
+            "После его удаления снова используется ключ из bot.env."
+        )
     lines = [
         f"<b>НАСТРОЙКИ: {h(meta['title']).upper()}</b>",
         "",
@@ -8442,6 +8489,51 @@ async def settings_category_text(category: str) -> str:
 async def settings_category_keyboard(category: str) -> InlineKeyboardMarkup:
     meta = SETTING_CATEGORIES[category]
     rows: list[list[InlineKeyboardButton]] = []
+    if category == "op":
+        rows.append([trafix_button()])
+    if category == "trafix":
+        enabled = await SETTINGS.enabled("trafix_enabled", True)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=EDITABLE_SETTINGS["trafix_token"],
+                    callback_data="admin:set:trafix_token",
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="Выключить Trafix" if enabled else "Включить Trafix",
+                    callback_data=f"admin:toggle:trafix_enabled:{int(not enabled)}",
+                )
+            ]
+        )
+        if SETTINGS.cache.get("trafix_token"):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="Удалить ключ из базы",
+                        callback_data="admin:setvalue:trafix_token:empty",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="Автодобор и лимит ОП", callback_data="admin:settings:op"
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="◁ Настройки", callback_data="admin:settings"
+                ),
+                InlineKeyboardButton(text="◁ Админ-панель", callback_data="admin:home"),
+            ]
+        )
+        return InlineKeyboardMarkup(inline_keyboard=rows)
     for key in meta["keys"]:
         if key not in EDITABLE_SETTINGS:
             continue
@@ -8582,6 +8674,8 @@ async def cb_admin_setvalue_setting(callback: CallbackQuery) -> None:
     if key not in EDITABLE_SETTINGS:
         await callback.answer("Настройка не найдена", show_alert=True)
         return
+    if key == "trafix_token" and raw_value != "empty":
+        return await callback.answer("Используйте кнопку ввода ключа.", show_alert=True)
     value = "" if raw_value == "empty" else raw_value
     if key in {"op_provider", "op_fallback_provider"}:
         value = (
@@ -8615,6 +8709,10 @@ async def cb_admin_set(callback: CallbackQuery, state: FSMContext) -> None:
     current = await SETTINGS.get(key)
     shown = mask_secret(current) if "token" in key else current
     hints: list[str] = []
+    if key == "trafix_token":
+        hints.append(
+            "Нужен ключ бота Trafix. Он сохранится в базе. Бот попробует удалить сообщение с ключом сразу после получения."
+        )
     if key in BOOLEAN_SETTING_KEYS:
         hints.append("Можно отправить: 1 или 0. Также доступны быстрые кнопки ниже.")
     if key == "op_provider":
@@ -8644,6 +8742,17 @@ async def admin_set_setting_value(message: Message, state: FSMContext) -> None:
         await message.answer("Настройка не найдена.")
         return
     value = (message.text or "").strip()
+    if key == "trafix_token":
+        try:
+            await message.delete()
+        except TelegramAPIError:
+            await message.answer(
+                "Не удалось удалить сообщение с ключом. Удалите его вручную."
+            )
+        if not re.fullmatch(r"[A-Za-z0-9._~+/=:@-]{1,512}", value):
+            return await message.answer(
+                "Отправьте только ключ бота Trafix без пробелов или /cancel."
+            )
     if key in {
         "base_speed_per_hour",
         "ref_speed_bonus",
@@ -8704,6 +8813,8 @@ async def admin_set_setting_value(message: Message, state: FSMContext) -> None:
     await log_action(message.from_user.id, "set_setting", {"key": key})
     await state.clear()
     saved_text = f"Настройка <b>{h(EDITABLE_SETTINGS[key])}</b> сохранена."
+    if category == "trafix":
+        saved_text += "\n\n" + await settings_category_text(category)
     if category in SETTING_CATEGORIES:
         await message.answer(
             saved_text,
@@ -9316,7 +9427,7 @@ async def cb_admin_tgrass(callback: CallbackQuery) -> None:
         "<b>ОП / VIEWS</b>",
         "",
         f"Автодобор ОП — {'включён' if await SETTINGS.enabled('op_rotation', True) else 'выключен'} · до {await rotation_limit()} заданий",
-        f"Trafix — {'ключ задан' if os.getenv('TRAFIX_BOT_KEY', '').strip() else 'нет ключа'}",
+        f"Trafix — {await trafix_status()}",
         f"Буст и ручной режим — <b>{h(provider.upper())}</b>",
         f"Fallback: <code>{h(fallback or 'выключен')}</code>",
         "",
@@ -9393,6 +9504,7 @@ async def cb_admin_tgrass(callback: CallbackQuery) -> None:
                     callback_data="admin:tgrass:views_test",
                 ),
             ],
+            [trafix_button()],
             [
                 InlineKeyboardButton(
                     text="Настройки ОП", callback_data="admin:settings:op"
