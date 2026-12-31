@@ -240,6 +240,57 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 (await c.execute_fetchone("SELECT balance FROM users"))["balance"], 100
             )
 
+    async def test_empty_menu_then_paid_task(self):
+        await self.enter()
+        async with await m.DB.connect() as c:
+            await c.execute("UPDATE users SET balance=17, held_balance=2 WHERE telegram_id=11")
+            await c.commit()
+        handler = AsyncMock()
+        with patch.object(Message, "answer", AsyncMock()) as answer, patch.object(
+            m, "request_tasks", AsyncMock(side_effect=[
+                dict(status="ok", sponsors=[]), self.offer, self.result
+            ])
+        ) as request:
+            for _ in range(2):
+                await m.gate_update(handler, message(11), {})
+                text = answer.call_args.args[0]
+                self.assertIn("Главное меню", text)
+                self.assertIn("на паузе", text)
+                self.assertIn("<b>17", text)
+                kb = answer.call_args.kwargs["reply_markup"]
+                self.assertEqual(kb.inline_keyboard[0][0].callback_data, "op:check")
+            request.assert_awaited_once()
+            handler.assert_not_called()
+            self.assertFalse(await m.GUARD.eligible(11))
+            async with await m.DB.connect() as c:
+                row = await c.execute_fetchone(
+                    "SELECT balance,held_balance,op_completed,boost_until FROM users WHERE telegram_id=11"
+                )
+                self.assertEqual(tuple(row), (17,2,0,0))
+                self.assertFalse(await c.execute_fetchone("SELECT 1 FROM receipts"))
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertIsNotNone(await m.get_latest_op_session(11, "piarflow", "v4_access"))
+            self.assertFalse(await m.GUARD.eligible(11))
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertTrue(await m.GUARD.eligible(11))
+
+    async def test_empty_other_providers(self):
+        await self.enter()
+        for provider, result in [
+            ("tgrass", dict(status="no_offers", offers=[])),
+            ("botohub", dict(completed=True, skip=True, tasks=[])),
+        ]:
+            await self.elapse()
+            m.SETTINGS.cache["op_provider"] = provider
+            with patch.object(m, "request_tasks", AsyncMock(return_value=result)) as req:
+                await m.sponsor_flow(self.chat, self.u, False, False)
+                self.assertEqual(req.call_args.args[0], provider)
+                self.assertIn("Главное меню", self.chat.answer.call_args.args[0])
+                self.assertFalse(await m.GUARD.eligible(11))
+                self.assertIsNone(await m.get_latest_op_session(11, provider, "v4_access"))
+
     async def test_zero(self):
         await self.enter()
         for result in [

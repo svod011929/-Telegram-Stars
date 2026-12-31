@@ -468,7 +468,7 @@ SETTING_CATEGORIES: dict[str, dict[str, Any]] = {
     },
     "op": {
         "title": "ОП: Tgrass / PiarFlow / BotoHub",
-        "description": "Режим обязательной подписки, fallback и API ключи.",
+        "description": "Если заданий нет, меню доступно без начислений и буста.",
         "keys": [
             "op_provider",
             "op_fallback_provider",
@@ -479,14 +479,10 @@ SETTING_CATEGORIES: dict[str, dict[str, Any]] = {
             "tgrass_reset_before_boost",
             "botohub_token",
             "botohub_url",
-            "botohub_required_no_sponsors_access",
-            "botohub_boost_no_sponsors_access",
             "botohub_bind_ttl_seconds",
             "piarflow_token",
             "piarflow_base_url",
             "piarflow_max_sponsors",
-            "piarflow_required_no_sponsors_access",
-            "piarflow_boost_no_sponsors_access",
             "piarflow_session_ttl_seconds",
         ],
     },
@@ -5658,6 +5654,35 @@ async def block_flag(uid):
         await c.commit()
 
 
+async def show_idle_menu(msg, uid):
+    """Read-only view. Never issue an access grant or run mining handlers."""
+    if not await GUARD.eligible(uid, paid=False):
+        return await msg.answer("Повторите вход через /start.")
+    if not await ensure_payout_channel_message_for_id(msg, uid):
+        return
+    stop_live_balance(uid)
+    async with await DB.connect() as c:
+        user = await c.execute_fetchone(
+            "SELECT balance, held_balance FROM users WHERE telegram_id=?", (uid,)
+        )
+    currency = h(await SETTINGS.get("currency_name"))
+    active = await count_active_referrals(uid)
+    text = (
+        "⭐ <b>Главное меню</b>\n\n"
+        f"Баланс — <b>{format_amount(user['balance'])}</b> {currency}\n"
+        f"В заявках — <b>{format_amount(user['held_balance'])}</b> {currency}\n"
+        f"Активных рефералов — <b>{active}</b>\n\n"
+        "Сейчас нет доступных заданий. Майнинг на паузе. "
+        "Когда появятся задания, выполните их и нажмите «Проверить», чтобы запустить майнинг."
+    )
+    buttons = [[ibutton("Проверить задания", callback_data="op:check", icon="loading")]]
+    link = await referral_link(msg.bot, uid)
+    if link:
+        text += f"\n\nВаша ссылка для приглашения\n<code>{h(link)}</code>"
+        buttons.append([ibutton("Пригласить друга", url="https://t.me/share/url?url=" + quote_plus(link), icon="people")])
+    return await msg.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
 async def sponsor_flow(msg, u, boost, checking):
     uid = u.id
     if not await GUARD.eligible(uid, paid=boost):
@@ -5687,6 +5712,8 @@ async def sponsor_flow(msg, u, boost, checking):
                 )
                 await c.commit()
             if not cur.rowcount:
+                if not boost and not session and not checking:
+                    return await show_idle_menu(msg, uid)
                 return await msg.answer("Подождите три секунды и повторите проверку.")
         if session:
             p, links = session["provider"], session["links"]
@@ -5773,9 +5800,11 @@ async def sponsor_flow(msg, u, boost, checking):
                 await save_op_session(uid, p, mode, links, result)
                 break
             else:
+                if not boost:
+                    return await show_idle_menu(msg, uid)
                 return await msg.answer("Новых заданий пока нет. Попробуйте позже.")
         return await msg.answer(
-            ("Для ускорения" if boost else "Для доступа")
+            ("Для ускорения" if boost else "Для запуска майнинга")
             + " выполните задания "
             + h(p)
             + " и нажмите «Проверить».",
