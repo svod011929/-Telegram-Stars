@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import quote_plus
+from urllib.parse import quote, urlencode
 
 import math
 from aiogram.types import WebAppInfo
@@ -78,7 +78,7 @@ load_dotenv()
 import antifraud as af
 from guard import Guard, ALLOWED
 
-APP_VERSION = "5.1.3"
+APP_VERSION = "5.1.4"
 TGRASS_DEFAULT_URL = "https://tgrass.space/offers"
 TGRASS_RESET_DEFAULT_URL = "https://tgrass.space/reset_offers"
 BOTOHUB_OP_DEFAULT_URL = "https://botohub.me/get-tasks"
@@ -4835,9 +4835,61 @@ async def main_menu_text(
     )
 
 
+async def invitation_button(link: str) -> InlineKeyboardButton:
+    policy = await economy_speed_policy()
+    base, _ = speed_with_policy(0, 0, 0, **policy)
+    first, _ = speed_with_policy(1, 0, 0, **policy)
+    bonus = max(0, first - base)
+    currency = (await SETTINGS.get("currency_name")).strip() or "⭐"
+    if currency.lower() in {
+        "звёзд",
+        "звезд",
+        "звезда",
+        "звёзды",
+        "звезды",
+        "stars",
+        "⭐",
+    }:
+        currency = "⭐"
+
+    def amount(value):
+        return f"{format_amount(value).replace('.', ',')} {currency}"
+
+    name = (await SETTINGS.get("bot_name")).strip() or "Star Miner"
+    lines = [
+        f"🚀 Присоединяйся ко мне в {name}!",
+        "",
+        f"⛏ Базовая скорость — {amount(base)} в час",
+    ]
+    if round(bonus, 4) > 0:
+        lines.append(f"👥 За первого активного друга — +{amount(bonus)} в час")
+    if any(
+        [
+            await SETTINGS.get(key)
+            for key in ("piarflow_token", "tgrass_token", "botohub_token")
+        ]
+    ):
+        duration = max(60, await SETTINGS.integer("boost_duration_seconds", 3600))
+        lines.append(
+            f"⚡ Буст ×{format_amount(policy['multiplier'])} на {format_duration(duration)}"
+        )
+    minimum = await SETTINGS.number("min_withdraw", 50)
+    if minimum > 0:
+        lines.append(f"💸 Вывод от {amount(minimum)}")
+    lines.extend(
+        [
+            "",
+            "Переходи по ссылке, пройди проверку и выполни задания, чтобы запустить майнинг.",
+        ]
+    )
+    query = urlencode({"url": link, "text": "\n".join(lines)}, quote_via=quote)
+    return ibutton(
+        "Пригласить друга", url="https://t.me/share/url?" + query, icon="people"
+    )
+
+
 async def main_menu_keyboard(bot: Bot, user_id: int) -> InlineKeyboardMarkup:
     link = await referral_link(bot, user_id)
-    share_url = "https://t.me/share/url?url=" + quote_plus(link)
     keyboard = [
         [ibutton("Обновить баланс", callback_data="menu:refresh", icon="loading")],
         [ibutton("Карта секторов", callback_data="game:sectors", icon="apps")],
@@ -4852,15 +4904,16 @@ async def main_menu_keyboard(bot: Bot, user_id: int) -> InlineKeyboardMarkup:
         ],
         [
             ibutton(
-                "Активировать буст x2 на 1 час",
+                f"Активировать буст ×2 на {format_duration(max(60, await SETTINGS.integer('boost_duration_seconds', 3600)))}",
                 callback_data="boost:start",
                 icon="gift",
             )
         ],
         [ibutton("Вывести", callback_data="withdraw:start", icon="send_money")],
         [ibutton("Топ пользователей", callback_data="top:menu", icon="stats_chart")],
-        [ibutton("Пригласить друга", url=share_url, icon="people")],
     ]
+    if link:
+        keyboard.append([await invitation_button(link)])
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
 
@@ -5794,15 +5847,7 @@ async def show_idle_menu(msg, uid, notice="Сейчас нет доступны�
     link = await referral_link(msg.bot, uid)
     if link:
         text += f"\n\nВаша ссылка для приглашения\n<code>{h(link)}</code>"
-        buttons.append(
-            [
-                ibutton(
-                    "Пригласить друга",
-                    url="https://t.me/share/url?url=" + quote_plus(link),
-                    icon="people",
-                )
-            ]
-        )
+        buttons.append([await invitation_button(link)])
     return await msg.answer(
         text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )

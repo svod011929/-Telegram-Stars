@@ -1,5 +1,5 @@
 import os, tempfile, asyncio, json, hmac, unittest
-from urllib.parse import urlencode
+from urllib.parse import urlencode, parse_qs, urlsplit
 from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
@@ -717,6 +717,52 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             req.assert_awaited_once()
             self.assertEqual(req.call_args.args[0], "piarflow")
             self.assertEqual(req.call_args.kwargs["limit"], 1)
+
+    async def test_invite_from_both_menus(self):
+        await self.enter()
+        m.SETTINGS.cache.update(
+            bot_name="Майнер & Co",
+            currency_name="звёзд",
+            base_speed_per_hour="1.25",
+            ref_speed_bonus="0.35",
+            min_withdraw="75",
+            boost_duration_seconds="5400",
+        )
+
+        def read(kb):
+            button = next(
+                b
+                for row in kb.inline_keyboard
+                for b in row
+                if b.text == "Пригласить друга"
+            )
+            return parse_qs(urlsplit(button.url).query)
+
+        invite = read(await m.main_menu_keyboard(self.chat.bot, 11))
+        await m.show_idle_menu(self.chat, 11)
+        self.assertEqual(
+            invite, read(self.chat.answer.call_args.kwargs["reply_markup"])
+        )
+        self.assertEqual(invite["url"], ["https://t.me/StarMinerTestBot?start=11"])
+        for phrase in (
+            "Майнер & Co",
+            "1,25 ⭐ в час",
+            "+0,35 ⭐ в час",
+            "Вывод от 75 ⭐",
+            "×2 на 1 ч. 30 мин.",
+            "выполни задания",
+        ):
+            self.assertIn(phrase, invite["text"][0])
+        self.assertLess(len((await m.invitation_button(invite["url"][0])).url), 2048)
+        await m.SETTINGS.set("ref_bonus_soft_cap", "0.1")
+        updated = read(await m.main_menu_keyboard(self.chat.bot, 12))
+        self.assertIn("+0,1 ⭐", updated["text"][0])
+        self.assertTrue(updated["url"][0].endswith("start=12"))
+        m.SETTINGS.cache.update(max_speed_per_hour="1", min_withdraw="0")
+        capped = read(await m.main_menu_keyboard(self.chat.bot, 11))["text"][0]
+        self.assertNotIn("активного друга", capped)
+        self.assertNotIn("Вывод от", capped)
+        self.assertIn("1 ⭐ в час", capped)
 
     async def test_signature(self):
         self.assertEqual(identify(signed(now()), "123:test")[0], 11)
