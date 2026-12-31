@@ -78,7 +78,7 @@ load_dotenv()
 import antifraud as af
 from guard import Guard, ALLOWED
 
-APP_VERSION = "5.1.2"
+APP_VERSION = "5.1.3"
 TGRASS_DEFAULT_URL = "https://tgrass.space/offers"
 TGRASS_RESET_DEFAULT_URL = "https://tgrass.space/reset_offers"
 BOTOHUB_OP_DEFAULT_URL = "https://botohub.me/get-tasks"
@@ -5756,7 +5756,7 @@ async def block_flag(uid):
         await c.commit()
 
 
-async def show_idle_menu(msg, uid, notice="Сейчас нет доступных заданий.", details=""):
+async def show_idle_menu(msg, uid, notice="Сейчас нет доступных заданий."):
     """Gameplay is separate from the confirmed earning interval."""
     if not await GUARD.eligible(uid, paid=False):
         return await msg.answer("Повторите вход через /start.")
@@ -5790,8 +5790,6 @@ async def show_idle_menu(msg, uid, notice="Сейчас нет доступны�
         ],
     ]
     if await is_admin(uid):
-        if details:
-            text += "\n\n<b>Диагностика ОП</b>\n" + h(details)
         buttons.append([ibutton("Админ-панель", callback_data="admin:home")])
     link = await referral_link(msg.bot, uid)
     if link:
@@ -6045,13 +6043,6 @@ async def collect_rotation(msg, u):
         ["piarflow"] if (await SETTINGS.get("piarflow_token")).strip() else []
     ) + others
     parts = []
-    diagnostics = {
-        p: "нет ключа"
-        for p in ("piarflow", "trafix", "tgrass", "botohub")
-        if p not in order
-    }
-    if not await SETTINGS.enabled("trafix_enabled", True):
-        diagnostics["trafix"] = "выключен"
     failed = False
     for index, name in enumerate(order):
         used = batch_links(parts)
@@ -6081,19 +6072,15 @@ async def collect_rotation(msg, u):
                 data = await select_piarflow(uid, data, remaining)
             links = list(issued(name, data, False))
             if not links:
-                diagnostics[name] = empty_reason(name, original)
-                failed |= diagnostics[name] in {
+                failed |= empty_reason(name, original) in {
                     "ошибка API",
                     "неожиданный формат ответа",
                 }
                 continue
             if set(used).intersection(links) or len(links) > remaining:
-                diagnostics[name] = "дубликат или превышен лимит"
                 continue
             if await already_used(uid, receipt_keys(name, data, False)):
-                diagnostics[name] = "задание уже засчитано"
                 continue
-            diagnostics[name] = f"выдано {len(links)}"
             ttl = await session_ttl(name)
             if name == "trafix":
                 ttl = min(ttl, data["expires_in"])
@@ -6108,21 +6095,17 @@ async def collect_rotation(msg, u):
             KeyError,
         ) as exc:
             failed = True
-            diagnostics[name] = op_problem(exc)
-            logger.warning("Rotation %s: %s", name, diagnostics[name])
-    details = "\n".join(f"{p} — {reason}" for p, reason in diagnostics.items())
+            logger.warning("Rotation %s: %s", name, op_problem(exc))
     if not parts:
         notice = (
-            "Не все сервисы заданий ответили. Повторите поиск позже."
+            "Не удалось загрузить задания. Попробуйте позже."
             if failed or not order
-            else "Сейчас нет новых оплачиваемых заданий."
+            else "Сейчас нет новых заданий."
         )
-        return await show_idle_menu(msg, uid, notice, details)
+        return await show_idle_menu(msg, uid, notice)
     batch = dict(parts=parts, bot=CONFIG.bot_token.split(":")[0], target=target)
     await save_op_session(uid, "rotation", "v4_access", batch_links(parts), batch)
-    return await show_batch(
-        msg, batch, h(details) + "\n\n" if await is_admin(uid) else ""
-    )
+    return await show_batch(msg, batch)
 
 
 async def store_batch(sid, batch):
@@ -6175,7 +6158,7 @@ async def check_rotation(msg, u, session, checking):
             return await show_batch(
                 msg,
                 batch,
-                f"{h(name)} временно недоступен. Повторите проверку позже.\n",
+                "Не удалось проверить задания. Попробуйте позже.\n",
             )
         if denied(result):
             await block_flag(uid)
@@ -6217,7 +6200,7 @@ async def check_rotation(msg, u, session, checking):
                 or len({x["offer_id"] for x in rows}) != len(rows)
             ):
                 return await show_batch(
-                    msg, batch, "Ошибка ответа Trafix. Повторите проверку позже.\n"
+                    msg, batch, "Не удалось проверить задания. Попробуйте позже.\n"
                 )
             statuses = {x.get("credit_status") for x in rows}
             if result.get("status") in ("session_expired", "no_offers") or statuses & {
@@ -6271,7 +6254,7 @@ async def check_rotation(msg, u, session, checking):
             if "hold" in statuses:
                 await store_batch(sid, batch)
                 return await show_batch(
-                    msg, batch, "Trafix проверяет оплату. Повторите проверку позже.\n"
+                    msg, batch, "Задание ещё проверяется. Попробуйте позже.\n"
                 )
             for x in rows:
                 if x.get("credit_status") == "already_paid" and x["offer_id"] in paid:
@@ -6420,9 +6403,7 @@ async def sponsor_flow(msg, u, boost, checking):
                 return await msg.answer("Новых заданий пока нет. Попробуйте позже.")
         return await msg.answer(
             ("Для ускорения" if boost else "Для запуска майнинга")
-            + " выполните задания "
-            + h(p)
-            + " и нажмите «Проверить».",
+            + " выполните задания и нажмите «Проверить».",
             reply_markup=await build_op_keyboard(
                 session_sponsors_from_links(links), action, boost
             ),

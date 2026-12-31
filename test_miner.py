@@ -438,12 +438,32 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         ):
             await m.sponsor_flow(self.chat, self.u, False, False)
             reply = self.chat.answer.call_args.args[0]
-            self.assertIn("ответили", reply)
+            self.assertIn("Не удалось загрузить", reply)
             self.assertNotIn("401", reply)
             with patch.object(m, "is_admin", AsyncMock(return_value=True)):
                 await self.elapse()
                 await m.sponsor_flow(self.chat, self.u, False, False)
-                self.assertIn("401", self.chat.answer.call_args.args[0])
+                self.assertEqual(reply, self.chat.answer.call_args.args[0])
+
+    async def test_task_prompt_has_no_diagnostics(self):
+        await self.enter()
+        m.SETTINGS.cache.update(
+            op_rotation="1", op_rotation_limit="1", tgrass_token="", botohub_token=""
+        )
+        with (
+            patch.object(m, "is_admin", AsyncMock(return_value=True)),
+            patch.object(m, "request_tasks", AsyncMock(return_value=self.offer)),
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            self.assertEqual(
+                self.chat.answer.call_args.args[0],
+                "Для запуска майнинга выполните задания и нажмите «Проверить».",
+            )
+            kb = self.chat.answer.call_args.kwargs["reply_markup"]
+            self.assertEqual(kb.inline_keyboard[0][0].url, "https://t.me/one")
+            self.assertIn(
+                "op:check", [b.callback_data for row in kb.inline_keyboard for b in row]
+            )
 
     async def test_op_dashboard(self):
         cb = SimpleNamespace(

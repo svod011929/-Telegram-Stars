@@ -1,4 +1,4 @@
-# Star Miner 5.1.2
+# Star Miner 5.1.3
 
 Telegram-бот с майнингом Stars, проверкой через Mini App и заданиями PiarFlow, Trafix, Tgrass и BotoHub. По умолчанию проверка выполняется на сервере Майнера. Ключи Cloudflare не нужны.
 

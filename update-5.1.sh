@@ -20,7 +20,7 @@ apply_update() {
         curl --proto '=https' -fsSL --max-time 45 --retry 2 "https://raw.githubusercontent.com/svod011929/-Telegram-Stars/${1:-main}/$f" -o "$work/$f"
     done
     (cd "$work" && sha256sum -c - <<'HASHES'
-3d26cafd2e1b328eeeeba5773dee36265ae323c5d973d1dfe8b3e769bce274fd  miner.py
+5e28199d1496510facce50f0ebe1e04e5456b7d89e4d48c84f7d27c5759d59f0  miner.py
 8b8768411abec7ae8818b0309857ebb7662c98c718f77606f60af857a5e2db3f  providers.py
 HASHES
     )
@@ -37,7 +37,7 @@ HASHES
     sleep 6
     systemctl is-active --quiet star-miner.service
     changed=0
-    echo 'Star Miner 5.1.2 запущен. Откройте /admin → Проверить все сервисы ОП.'
+    echo 'Star Miner 5.1.3 запущен. Откройте /admin → Проверить все сервисы ОП.'
 }
 
 cleanup() {
