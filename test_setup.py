@@ -35,6 +35,7 @@ class WizardTest(unittest.TestCase):
             "2",
             "1",
             "1",
+            "1",
             "3",
             "",
         ]
@@ -43,6 +44,7 @@ class WizardTest(unittest.TestCase):
             "test_tgrass",
             "test_piarflow",
             "test_botohub",
+            "test_trafix",
         ]
         with (
             tempfile.TemporaryDirectory() as d,
@@ -64,6 +66,8 @@ class WizardTest(unittest.TestCase):
                 self.assertEqual(contents, setup.CONFIG.read_text())
                 self.assertEqual(os.stat(setup.CONFIG).st_mode & 0o777, 0o600)
             values = dict(line.split("=", 1) for line in contents.splitlines())
+            self.assertEqual(values["TRAFIX_BOT_KEY"], "test_trafix")
+            self.assertNotIn("test_trafix", out.getvalue())
             self.assertEqual(values["OP_PROVIDER"], "tgrass")
             self.assertEqual(values["OP_FALLBACK_PROVIDER"], "botohub")
             self.assertEqual(values["ADMIN_IDS"], "100000001,100000002")

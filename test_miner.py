@@ -47,6 +47,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         await m.DB.init()
         await m.SETTINGS.load()
         m.SETTINGS.cache.update(
+            op_rotation="0",
             op_provider="piarflow",
             op_fallback_provider="",
             payout_channel_required="0",
@@ -90,6 +91,237 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         ):
             await m.sponsor_flow(self.chat, self.u, False, False)
         return await m.get_latest_op_session(11, "piarflow", "v4_access")
+
+    async def test_rotation_empty_referral(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1")
+        await m.ensure_user(message(12))
+        async with await m.DB.connect() as c:
+            await c.execute("UPDATE users SET referrer_id=12 WHERE telegram_id=11")
+            await c.commit()
+        with patch.object(
+            m, "request_tasks", AsyncMock(return_value=dict(status="no_offers"))
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+        self.assertIn("Главное меню", self.chat.answer.call_args.args[0])
+        self.assertEqual(await m.count_active_referrals(12), 0)
+        self.assertFalse(await m.GUARD.eligible(11))
+        async with await m.DB.connect() as c:
+            self.assertFalse(await c.execute_fetchone("SELECT 1 FROM payments"))
+            self.assertEqual(
+                (
+                    await c.execute_fetchone(
+                        "SELECT balance FROM users WHERE telegram_id=12"
+                    )
+                )["balance"],
+                0,
+            )
+
+    def trafix_offer(self, key="t1", kind="channel"):
+        return dict(
+            status="pending",
+            session_id="sid" + key,
+            expires_in=500,
+            sponsors=[
+                dict(
+                    type=kind,
+                    offer_id=key,
+                    link="https://t.me/" + key,
+                    completed=False,
+                    payout="1.00" if kind != "register" else None,
+                )
+            ],
+        )
+
+    def trafix_result(self, key="t1", status="paid"):
+        return dict(
+            status="completed",
+            all_completed=True,
+            results=[dict(offer_id=key, completed=True, credit_status=status)],
+        )
+
+    async def test_rotation_all(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1", op_provider="tgrass")
+        tg = dict(link="https://t.me/tg", subscribed=False, offer_id=42, price=2)
+        bh = dict(url="https://t.me/bh", completed=False, resource_id="123")
+        with (
+            patch.dict(os.environ, TRAFIX_BOT_KEY="tfx_test_dummy"),
+            patch.object(
+                m.PIARFLOW, "get_sponsors", AsyncMock(return_value=self.offer)
+            ) as pf,
+            patch.object(
+                m.PIARFLOW, "check_sponsors", AsyncMock(return_value=self.result)
+            ) as check,
+            patch.object(
+                m.TGRASS,
+                "get_offers",
+                AsyncMock(
+                    side_effect=[
+                        dict(status="not_ok", offers=[tg]),
+                        dict(status="ok", offers=[dict(tg, subscribed=True)]),
+                    ]
+                ),
+            ),
+            patch.object(
+                m.BOTOHUB_OP,
+                "get_tasks",
+                AsyncMock(
+                    side_effect=[
+                        dict(completed=False, skip=False, tasks=[bh]),
+                        dict(
+                            completed=True, skip=False, tasks=[dict(bh, completed=True)]
+                        ),
+                    ]
+                ),
+            ),
+            patch.object(
+                m,
+                "trafix_request",
+                AsyncMock(
+                    side_effect=[
+                        self.trafix_offer(),
+                        self.trafix_result(status="hold"),
+                        self.trafix_result(),
+                    ]
+                ),
+            ) as tf,
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            self.assertEqual(pf.call_args.kwargs["max_sponsors"], 5)
+            s = await m.get_latest_op_session(11, "rotation", "v4_access")
+            self.assertEqual(s["links"][0], "https://t.me/one")
+            self.assertEqual(len(s["links"]), 4)
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertFalse(await m.GUARD.eligible(11))
+            self.assertEqual(tf.call_args.args[2], "sidt1")
+            await self.elapse()
+            await m.sponsor_flow(self.chat, self.u, False, True)
+            self.assertTrue(await m.GUARD.eligible(11))
+            check.assert_awaited_once()
+            self.assertFalse(await m.grant(s, []))
+            async with await m.DB.connect() as c:
+                self.assertEqual(
+                    len(await c.execute_fetchall("SELECT * FROM payments")), 1
+                )
+
+    async def test_rotation_registration(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1", tgrass_token="", botohub_token="")
+        done = self.trafix_result("reg", "not_payable")
+        done["next_session"] = self.trafix_offer()
+        with (
+            patch.dict(os.environ, TRAFIX_BOT_KEY="tfx_test_x"),
+            patch.object(
+                m.PIARFLOW,
+                "get_sponsors",
+                AsyncMock(return_value=dict(status="ok", sponsors=[])),
+            ),
+            patch.object(
+                m,
+                "trafix_request",
+                AsyncMock(
+                    side_effect=[
+                        self.trafix_offer("reg", "register"),
+                        done,
+                        self.trafix_result(status="already_paid"),
+                    ]
+                ),
+            ) as tf,
+        ):
+            for checking in [False, True, True]:
+                await self.elapse()
+                await m.sponsor_flow(self.chat, self.u, False, checking)
+                self.assertFalse(await m.GUARD.eligible(11))
+            self.assertEqual(tf.call_args.args[2], "sidt1")
+
+    async def test_rotation_fake(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1")
+        with patch.object(
+            m, "request_tasks", AsyncMock(side_effect=[self.offer, dict(fake=True)])
+        ):
+            await m.sponsor_flow(self.chat, self.u, False, False)
+        self.assertFalse(await m.GUARD.eligible(11, paid=False))
+        self.assertIsNone(await m.get_latest_op_session(11, "rotation", "v4_access"))
+
+    async def test_rotation_duplicate_and_timeout(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1")
+        duplicate = dict(
+            completed=False,
+            skip=False,
+            tasks=[dict(url="https://t.me/one", resource_id="x", completed=False)],
+        )
+        with patch.object(
+            m,
+            "request_tasks",
+            AsyncMock(side_effect=[self.offer, duplicate, TimeoutError()]),
+        ) as req:
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            self.assertEqual(req.await_count, 3)
+            self.assertEqual(req.await_args_list[0].args[0], "piarflow")
+        s = await m.get_latest_op_session(11, "rotation", "v4_access")
+        self.assertEqual(s["links"], ["https://t.me/one"])
+        self.assertFalse(await m.GUARD.eligible(11))
+
+    async def test_trafix_http(self):
+        with (
+            patch.dict(os.environ, TRAFIX_BOT_KEY="tfx_test_dummy"),
+            patch.object(m.aiohttp.ClientSession, "post") as post,
+        ):
+            response = post.return_value.__aenter__.return_value
+            response.status = 200
+            response.json = AsyncMock(return_value=self.trafix_offer())
+            await m.trafix_request(11, 3)
+            self.assertTrue(post.call_args.args[0].endswith("/mandatory/sponsors"))
+            self.assertEqual(
+                post.call_args.kwargs["json"],
+                dict(
+                    user=dict(id=11, chat_id=11),
+                    max_sponsors=3,
+                    excluded_resource_ids=[],
+                ),
+            )
+            self.assertFalse(post.call_args.kwargs["allow_redirects"])
+            response.json = AsyncMock(return_value=self.trafix_result())
+            await m.trafix_request(11, session_id="abc")
+            self.assertTrue(post.call_args.args[0].endswith("/mandatory/check"))
+            self.assertEqual(
+                post.call_args.kwargs["json"], dict(user_id=11, session_id="abc")
+            )
+            with patch.object(m, "_trafix_retry", 0):
+                response.status = 429
+                response.headers = {"Retry-After": "10"}
+                response.json = AsyncMock(return_value=dict(retry_after_ms=5000))
+                for _ in range(2):
+                    with self.assertRaises(RuntimeError):
+                        await m.trafix_request(11, session_id="abc")
+                self.assertEqual(post.call_count, 3)
+
+    async def test_trafix_validation(self):
+        offer = self.trafix_offer()
+        for result in [
+            self.trafix_result("other"),
+            self.trafix_result(status="revoked"),
+            self.trafix_result(status="antifraud_rejected"),
+            dict(self.trafix_result(), all_completed=False),
+        ]:
+            self.assertFalse(
+                m.confirmed("trafix", False, offer, ["https://t.me/t1"], result)
+            )
+
+    async def test_rotation_limit(self):
+        await self.enter()
+        m.SETTINGS.cache.update(op_rotation="1", op_rotation_limit="1")
+        with patch.object(
+            m, "request_tasks", AsyncMock(return_value=self.offer)
+        ) as req:
+            await m.sponsor_flow(self.chat, self.u, False, False)
+            req.assert_awaited_once()
+            self.assertEqual(req.call_args.args[0], "piarflow")
+            self.assertEqual(req.call_args.kwargs["limit"], 1)
 
     async def test_signature(self):
         self.assertEqual(identify(signed(now()), "123:test")[0], 11)
@@ -243,14 +475,25 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_menu_then_paid_task(self):
         await self.enter()
         async with await m.DB.connect() as c:
-            await c.execute("UPDATE users SET balance=17, held_balance=2 WHERE telegram_id=11")
+            await c.execute(
+                "UPDATE users SET balance=17, held_balance=2 WHERE telegram_id=11"
+            )
             await c.commit()
         handler = AsyncMock()
-        with patch.object(Message, "answer", AsyncMock()) as answer, patch.object(
-            m, "request_tasks", AsyncMock(side_effect=[
-                dict(status="ok", sponsors=[]), self.offer, self.result
-            ])
-        ) as request:
+        with (
+            patch.object(Message, "answer", AsyncMock()) as answer,
+            patch.object(
+                m,
+                "request_tasks",
+                AsyncMock(
+                    side_effect=[
+                        dict(status="ok", sponsors=[]),
+                        self.offer,
+                        self.result,
+                    ]
+                ),
+            ) as request,
+        ):
             for _ in range(2):
                 await m.gate_update(handler, message(11), {})
                 text = answer.call_args.args[0]
@@ -266,11 +509,13 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 row = await c.execute_fetchone(
                     "SELECT balance,held_balance,op_completed,boost_until FROM users WHERE telegram_id=11"
                 )
-                self.assertEqual(tuple(row), (17,2,0,0))
+                self.assertEqual(tuple(row), (17, 2, 0, 0))
                 self.assertFalse(await c.execute_fetchone("SELECT 1 FROM receipts"))
             await self.elapse()
             await m.sponsor_flow(self.chat, self.u, False, True)
-            self.assertIsNotNone(await m.get_latest_op_session(11, "piarflow", "v4_access"))
+            self.assertIsNotNone(
+                await m.get_latest_op_session(11, "piarflow", "v4_access")
+            )
             self.assertFalse(await m.GUARD.eligible(11))
             await self.elapse()
             await m.sponsor_flow(self.chat, self.u, False, True)
@@ -284,12 +529,16 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         ]:
             await self.elapse()
             m.SETTINGS.cache["op_provider"] = provider
-            with patch.object(m, "request_tasks", AsyncMock(return_value=result)) as req:
+            with patch.object(
+                m, "request_tasks", AsyncMock(return_value=result)
+            ) as req:
                 await m.sponsor_flow(self.chat, self.u, False, False)
                 self.assertEqual(req.call_args.args[0], provider)
                 self.assertIn("Главное меню", self.chat.answer.call_args.args[0])
                 self.assertFalse(await m.GUARD.eligible(11))
-                self.assertIsNone(await m.get_latest_op_session(11, provider, "v4_access"))
+                self.assertIsNone(
+                    await m.get_latest_op_session(11, provider, "v4_access")
+                )
 
     async def test_zero(self):
         await self.enter()

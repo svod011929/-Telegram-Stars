@@ -78,7 +78,7 @@ load_dotenv()
 import antifraud as af
 from guard import Guard, ALLOWED
 
-APP_VERSION = "5.0"
+APP_VERSION = "5.1"
 TGRASS_DEFAULT_URL = "https://tgrass.space/offers"
 TGRASS_RESET_DEFAULT_URL = "https://tgrass.space/reset_offers"
 BOTOHUB_OP_DEFAULT_URL = "https://botohub.me/get-tasks"
@@ -145,6 +145,8 @@ ENV_DEFAULTS: dict[str, str] = {
         "BOTOHUB_BOOST_NO_SPONSORS_ACCESS", "0"
     ),
     "botohub_bind_ttl_seconds": os.getenv("BOTOHUB_BIND_TTL_SECONDS", "180"),
+    "op_rotation": os.getenv("OP_ROTATION", "1"),
+    "op_rotation_limit": os.getenv("OP_ROTATION_LIMIT", "5"),
     "op_provider": os.getenv("OP_PROVIDER", "piarflow"),
     "op_fallback_provider": os.getenv("OP_FALLBACK_PROVIDER", ""),
     "piarflow_token": os.getenv("PIARFLOW_TOKEN", ""),
@@ -311,7 +313,9 @@ EDITABLE_SETTINGS: dict[str, str] = {
     "botohub_required_no_sponsors_access": "BotoHub: пускать без спонсоров: 1/0",
     "botohub_boost_no_sponsors_access": "BotoHub: буст без спонсоров: 1/0",
     "botohub_bind_ttl_seconds": "BotoHub: время привязки заданий, сек.",
-    "op_provider": "Режим ОП: tgrass / piarflow / botohub",
+    "op_rotation": "Автодобор заданий ОП",
+    "op_rotation_limit": "Всего заданий ОП (1–10)",
+    "op_provider": "Буст и ручной режим ОП: tgrass / piarflow / botohub",
     "op_fallback_provider": "Fallback ОП: пусто / tgrass / piarflow / botohub",
     "piarflow_token": "Токен PiarFlow ОП",
     "piarflow_base_url": "URL PiarFlow API",
@@ -467,9 +471,11 @@ SETTING_CATEGORIES: dict[str, dict[str, Any]] = {
         ],
     },
     "op": {
-        "title": "ОП: Tgrass / PiarFlow / BotoHub",
+        "title": "ОП: PiarFlow / Trafix / Tgrass / BotoHub",
         "description": "Если заданий нет, меню доступно без начислений и буста.",
         "keys": [
+            "op_rotation",
+            "op_rotation_limit",
             "op_provider",
             "op_fallback_provider",
             "tgrass_token",
@@ -580,6 +586,7 @@ SETTING_CATEGORIES: dict[str, dict[str, Any]] = {
 }
 
 BOOLEAN_SETTING_KEYS: set[str] = {
+    "op_rotation",
     "tgrass_reset_before_boost",
     "botohub_required_no_sponsors_access",
     "botohub_boost_no_sponsors_access",
@@ -5335,6 +5342,7 @@ async def build_op_keyboard(
 GUARD = Guard(DB, CONFIG.bot_token)
 from providers import (
     NAMES,
+    rotation_keys,
     clean,
     flagged,
     confirmed,
@@ -5528,10 +5536,23 @@ async def grant(session, result):
             return False
         offer = json.loads(s["response_json"])
         links = json.loads(s["links_json"])
+        if p == "rotation" and (
+            result != [part.get("check") for part in offer["parts"]]
+            or offer["bot"] != CONFIG.bot_token.split(":")[0]
+            or any("check" not in part for part in offer["parts"])
+        ):
+            return False
         if not confirmed(p, boost, offer, links, result):
             return False
         keys = receipt_keys(p, offer, boost)
         for key in keys:
+            if key.startswith("trafix:"):
+                global_key = f"{offer['bot']}:{key}"
+                inserted = await c.execute(
+                    "INSERT OR IGNORE INTO receipts VALUES(0,?,?)", (global_key, sid)
+                )
+                if not inserted.rowcount:
+                    return False
             cur = await c.execute(
                 "INSERT OR IGNORE INTO receipts VALUES(?,?,?)", (uid, key, sid)
             )
@@ -5565,6 +5586,8 @@ async def grant(session, result):
 
 
 def receipt_keys(p, d, boost):
+    if p == "rotation":
+        return rotation_keys(d)
     entries = issued(p, d, boost)
     return list(entries) + [f"{p}:{v}" for v in entries.values() if v is not None]
 
@@ -5581,11 +5604,17 @@ async def session_ttl(p):
     return 1800
 
 
-async def raw_request_tasks(p, u, mode, boost, links=None):
+async def raw_request_tasks(p, u, mode, boost, links=None, limit=None, session_id=None):
+    if p == "trafix":
+        return await trafix_request(u.id, limit, session_id)
     if p == "piarflow":
         if links:
             return await PIARFLOW.check_sponsors(u.id, links, mode=mode)
-        return await PIARFLOW.get_sponsors(u, u.id, mode=mode)
+        if limit:
+            limit = min(
+                limit, max(1, await SETTINGS.integer("piarflow_max_sponsors", 5))
+            )
+        return await PIARFLOW.get_sponsors(u, u.id, mode=mode, max_sponsors=limit)
     if p == "botohub":
         return await BOTOHUB_OP.get_tasks(
             u, mode=mode, is_task=boost, extended=not boost
@@ -5597,14 +5626,18 @@ async def raw_request_tasks(p, u, mode, boost, links=None):
             and await SETTINGS.enabled("tgrass_reset_before_boost", True)
         ):
             await TGRASS.reset_offers(u.id)
-        return await TGRASS.get_offers(u, mode=mode)
+        if limit:
+            cap = await SETTINGS.integer("tgrass_offers_limit", 0)
+            if cap > 0:
+                limit = min(limit, cap)
+        return await TGRASS.get_offers(u, mode=mode, offers_limit=limit)
     raise ValueError("provider")
 
 
-async def request_tasks(p, u, mode, boost, links=None):
+async def request_tasks(p, u, mode, boost, links=None, limit=None, session_id=None):
     outcome = ""
     try:
-        result = await raw_request_tasks(p, u, mode, boost, links)
+        result = await raw_request_tasks(p, u, mode, boost, links, limit, session_id)
         records = [
             item
             for field in ("sponsors", "offers", "tasks")
@@ -5679,8 +5712,353 @@ async def show_idle_menu(msg, uid):
     link = await referral_link(msg.bot, uid)
     if link:
         text += f"\n\nВаша ссылка для приглашения\n<code>{h(link)}</code>"
-        buttons.append([ibutton("Пригласить друга", url="https://t.me/share/url?url=" + quote_plus(link), icon="people")])
-    return await msg.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+        buttons.append(
+            [
+                ibutton(
+                    "Пригласить друга",
+                    url="https://t.me/share/url?url=" + quote_plus(link),
+                    icon="people",
+                )
+            ]
+        )
+    return await msg.answer(
+        text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+
+
+_trafix_retry = 0.0
+
+
+async def trafix_request(uid, limit=None, session_id=None):
+    global _trafix_retry
+    key = os.getenv("TRAFIX_BOT_KEY", "").strip()
+    if not key or time.monotonic() < _trafix_retry:
+        raise RuntimeError("Trafix unavailable")
+    headers = {"Authorization": "Bearer " + key}
+    if key.startswith("tfx_test_"):
+        headers["X-Trafix-Mock-Scenario"] = os.getenv("TRAFIX_MOCK_SCENARIO", "ok")
+    if session_id:
+        path = "check"
+        body = dict(user_id=uid, session_id=session_id)
+    else:
+        path = "sponsors"
+        body = dict(
+            user=dict(id=uid, chat_id=uid), max_sponsors=limit, excluded_resource_ids=[]
+        )
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as client:
+        for attempt in range(2):
+            try:
+                async with client.post(
+                    "https://ref.trafixapp.xyz/v1/mandatory/" + path,
+                    headers=headers,
+                    json=body,
+                    allow_redirects=False,
+                ) as response:
+                    if response.status == 429:
+                        try:
+                            info = await response.json()
+                            wait = max(
+                                float(response.headers.get("Retry-After", "0")),
+                                float(info.get("retry_after_ms", 0)) / 1000,
+                            )
+                        except (
+                            ValueError,
+                            TypeError,
+                            AttributeError,
+                            aiohttp.ClientError,
+                        ):
+                            wait = 60
+                        _trafix_retry = time.monotonic() + max(1, wait)
+                        raise RuntimeError("Trafix cooldown")
+                    if session_id and response.status in (404, 410):
+                        return {"status": "session_expired"}
+                    if response.status >= 500:
+                        raise aiohttp.ClientError()
+                    if response.status != 200:
+                        raise RuntimeError("Trafix rejected")
+                    data = await response.json()
+                    if not isinstance(data, dict):
+                        raise RuntimeError("Invalid response")
+                    if key.startswith("tfx_test_") and session_id:
+                        data["sandbox"] = True
+                    return data
+            except (TimeoutError, aiohttp.ClientError):
+                if attempt or not session_id:
+                    raise
+                await asyncio.sleep(0.4)
+
+
+async def rotation_limit():
+    return max(1, min(10, await SETTINGS.integer("op_rotation_limit", 5)))
+
+
+def denied(data):
+    return flagged(data) or any(
+        flagged(item) or item.get("credit_status") == "antifraud_rejected"
+        for field in ("sponsors", "offers", "tasks", "results")
+        for item in (data.get(field) or [])
+        if isinstance(item, dict)
+    )
+
+
+def batch_links(parts):
+    return [
+        link for part in parts for link in issued(part["name"], part["offer"], False)
+    ]
+
+
+async def already_used(uid, keys):
+    async with await DB.connect() as c:
+        for key in keys:
+            if key.startswith("trafix:") and await c.execute_fetchone(
+                "SELECT 1 FROM receipts WHERE uid=0 AND link=?",
+                (CONFIG.bot_token.split(":")[0] + ":" + key,),
+            ):
+                return True
+        return await c.execute_fetchone(
+            "SELECT 1 FROM receipts WHERE uid=? AND link IN ("
+            + ",".join("?" for _ in keys)
+            + ")",
+            (uid, *keys),
+        )
+
+
+async def show_batch(msg, batch, notice=""):
+    offers = []
+    for part in batch["parts"]:
+        if "check" in part:
+            continue
+        if part["name"] == "trafix":
+            offers.extend(
+                x
+                for x in part["offer"]["sponsors"]
+                if not x["completed"] and x["offer_id"] not in part.get("finished", [])
+            )
+        else:
+            offers.extend(
+                session_sponsors_from_links(
+                    list(issued(part["name"], part["offer"], False))
+                )
+            )
+    return await msg.answer(
+        notice + "Для запуска майнинга выполните задания и нажмите «Проверить».",
+        reply_markup=await build_op_keyboard(offers, "op:check"),
+    )
+
+
+async def collect_rotation(msg, u):
+    uid = u.id
+    target = await rotation_limit()
+    others = []
+    for name in ("trafix", "tgrass", "botohub"):
+        if (
+            os.getenv("TRAFIX_BOT_KEY", "").strip()
+            if name == "trafix"
+            else (await SETTINGS.get(name + "_token")).strip()
+        ):
+            others.append(name)
+    if others:
+        async with await DB.connect() as c:
+            row = await c.execute_fetchone(
+                "SELECT COUNT(*) AS n FROM op_sessions WHERE user_id=? AND provider='rotation'",
+                (uid,),
+            )
+        start = (uid + row["n"]) % len(others)
+        others = others[start:] + others[:start]
+    order = (
+        ["piarflow"] if (await SETTINGS.get("piarflow_token")).strip() else []
+    ) + others
+    parts = []
+    for index, name in enumerate(order):
+        used = batch_links(parts)
+        remaining = target - len(used)
+        if remaining <= 0:
+            break
+        limit = (
+            remaining
+            if name == "piarflow"
+            else max(1, remaining // (len(order) - index))
+        )
+        try:
+            async with asyncio.timeout(7):
+                data = await request_tasks(name, u, "v4_access", False, limit=limit)
+            if denied(data):
+                await block_flag(uid)
+                return await msg.answer(
+                    "Партнёр ограничил доступ. Повторите вход через сутки."
+                )
+            if name == "piarflow" and data.get("status") == "register":
+                return await msg.answer(
+                    await piarflow_register_text(),
+                    reply_markup=await piarflow_register_keyboard("op:check", data),
+                )
+            links = list(issued(name, data, False))
+            if not links or set(used).intersection(links) or len(links) > remaining:
+                continue
+            if await already_used(uid, receipt_keys(name, data, False)):
+                continue
+            ttl = await session_ttl(name)
+            if name == "trafix":
+                ttl = min(ttl, data["expires_in"])
+            parts.append(dict(name=name, offer=data, until=now_ts() + ttl, limit=limit))
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+        ) as exc:
+            logger.warning("Rotation %s: %s", name, type(exc).__name__)
+    if not parts:
+        return await show_idle_menu(msg, uid)
+    batch = dict(parts=parts, bot=CONFIG.bot_token.split(":")[0], target=target)
+    await save_op_session(uid, "rotation", "v4_access", batch_links(parts), batch)
+    return await show_batch(msg, batch)
+
+
+async def store_batch(sid, batch):
+    async with await DB.connect() as c:
+        await c.execute(
+            "UPDATE op_sessions SET response_json=?,links_json=? WHERE id=? AND status='pending' AND provider='rotation'",
+            (json.dumps(batch), json.dumps(batch_links(batch["parts"])), sid),
+        )
+        await c.commit()
+
+
+async def check_rotation(msg, u, session, checking):
+    uid, sid = u.id, session["id"]
+    batch = json.loads(session["response_json"])
+    parts = batch["parts"]
+
+    async def close(reason):
+        await finish_op_session(sid, reason, batch)
+        return await show_idle_menu(msg, uid)
+
+    state = await GUARD.state(uid)
+    if (
+        batch["bot"] != CONFIG.bot_token.split(":")[0]
+        or session["created_at"] < state["last_ts"]
+        or any("check" not in p and p["until"] <= now_ts() for p in parts)
+    ):
+        await finish_op_session(sid, "expired", batch)
+        return await collect_rotation(msg, u)
+    if not checking:
+        return await show_batch(msg, batch)
+    for part in parts:
+        if "check" in part:
+            continue
+        name, offer = part["name"], part["offer"]
+        links = list(issued(name, offer, False))
+        try:
+            async with asyncio.timeout(14):
+                result = await request_tasks(
+                    name,
+                    u,
+                    "v4_access",
+                    False,
+                    links,
+                    limit=part["limit"],
+                    session_id=offer.get("session_id"),
+                )
+        except (RuntimeError, TimeoutError, aiohttp.ClientError, ValueError):
+            return await show_batch(
+                msg, batch, "Сервис временно недоступен. Повторите проверку позже.\n"
+            )
+        if denied(result):
+            await block_flag(uid)
+            return await msg.answer(
+                "Партнёр ограничил доступ. Повторите вход через сутки."
+            )
+        if name == "trafix":
+            if result.get("sandbox"):
+                return await close("sandbox")
+            rows = result.get("results", [])
+            if (
+                not isinstance(rows, list)
+                or any(
+                    not isinstance(x, dict) or not isinstance(x.get("offer_id"), str)
+                    for x in rows
+                )
+                or len({x["offer_id"] for x in rows}) != len(rows)
+            ):
+                return await show_batch(
+                    msg, batch, "Ошибка ответа Trafix. Повторите проверку позже.\n"
+                )
+            statuses = {x.get("credit_status") for x in rows}
+            if result.get("status") in ("session_expired", "no_offers") or statuses & {
+                "expired",
+                "revoked",
+            }:
+                return await close("expired")
+            nxt = result.get("next_session")
+            if nxt and denied(nxt):
+                await block_flag(uid)
+                return await msg.answer("Партнёр ограничил доступ.")
+            if (
+                nxt
+                and nxt.get("status") == "pending"
+                and all(x["type"] == "register" for x in offer["sponsors"])
+                and confirmed(name, False, offer, links, result)
+            ):
+                new_links = issued(name, nxt, False)
+                rest = batch_links([p for p in parts if p is not part])
+                if (
+                    not new_links
+                    or set(new_links).intersection(rest)
+                    or len(rest) + len(new_links) > batch["target"]
+                    or await already_used(uid, receipt_keys(name, nxt, False))
+                ):
+                    return await close("expired")
+                part.update(
+                    offer=nxt,
+                    until=now_ts() + min(1800, nxt["expires_in"]),
+                    finished=[],
+                )
+                await store_batch(sid, batch)
+                return await show_batch(msg, batch)
+            part["finished"] = [
+                x["offer_id"] for x in rows if x.get("completed") is True
+            ]
+            paid = set(part.get("paid", []))
+            if (
+                clean(result)
+                and result.get("ok", True) is True
+                and result.get("status") in ("completed", "incomplete")
+            ):
+                paid.update(
+                    x["offer_id"]
+                    for x in rows
+                    if x.get("completed") is True
+                    and x.get("credit_status") == "paid"
+                    and x["offer_id"] in issued(name, offer, False).values()
+                )
+            part["paid"] = sorted(paid)
+            if "hold" in statuses:
+                await store_batch(sid, batch)
+                return await show_batch(
+                    msg, batch, "Trafix проверяет оплату. Повторите проверку позже.\n"
+                )
+            for x in rows:
+                if x.get("credit_status") == "already_paid" and x["offer_id"] in paid:
+                    x["credit_status"] = "paid"
+        if confirmed(name, False, offer, links, result):
+            part["check"] = result
+        elif (
+            result.get("status") == "not_counted"
+            or result.get("paid") is False
+            or result.get("counted") is False
+        ):
+            return await close("unpaid")
+        await store_batch(sid, batch)
+    if not all("check" in p for p in parts):
+        return await show_batch(msg, batch, "Остались неподтверждённые задания.\n")
+    if await grant(session, [p["check"] for p in parts]):
+        if await ensure_payout_channel_message_for_id(msg, uid):
+            return await show_verified(msg, uid)
+        return
+    return await close("unpaid")
 
 
 async def sponsor_flow(msg, u, boost, checking):
@@ -5715,6 +6093,10 @@ async def sponsor_flow(msg, u, boost, checking):
                 if not boost and not session and not checking:
                     return await show_idle_menu(msg, uid)
                 return await msg.answer("Подождите три секунды и повторите проверку.")
+        if session and session["provider"] == "rotation":
+            return await check_rotation(msg, u, session, checking)
+        if not session and not boost and await SETTINGS.enabled("op_rotation", True):
+            return await collect_rotation(msg, u)
         if session:
             p, links = session["provider"], session["links"]
             if checking:
@@ -6088,6 +6470,12 @@ def offer_type(offer: Any) -> str:
 
 def sponsor_button_label(offer: Any, index: int) -> str:
     kind = offer_type(offer)
+    if kind == "register":
+        return (
+            "Заполнить профиль"
+            if "register_profile" in offer_link(offer)
+            else "Регистрация"
+        )
     if kind == "channel":
         return f"Канал {index}"
     if kind == "bot":
@@ -6708,7 +7096,8 @@ async def admin_panel_text() -> str:
         f"Антифрод: высокий риск — <b>{antifraud['high']}</b>, "
         f"заморожено — <b>{antifraud['frozen']}</b>\n"
         f"Канал выплат: <code>{h(payout_channel or 'не настроен')}</code>\n"
-        f"Режим ОП: <b>{h(provider.upper())}</b>\n"
+        f"Автодобор ОП — {'включён' if await SETTINGS.enabled('op_rotation', True) else 'выключен'} · лимит {await rotation_limit()}\n"
+        f"Буст и ручной режим ОП: <b>{h(provider.upper())}</b>\n"
         f"Токен ОП: <code>{h(mask_secret(token))}</code>"
     )
 
@@ -8267,6 +8656,7 @@ async def admin_set_setting_value(message: Message, state: FSMContext) -> None:
         "max_speed_per_hour",
         "botohub_views_action_interval",
         "botohub_views_min_interval_seconds",
+        "op_rotation_limit",
         "piarflow_max_sponsors",
         "piarflow_session_ttl_seconds",
         "botohub_bind_ttl_seconds",
@@ -8293,6 +8683,8 @@ async def admin_set_setting_value(message: Message, state: FSMContext) -> None:
         if safe_float(value, -1) < 0:
             await message.answer("Введите число больше или равное 0.")
             return
+    if key == "op_rotation_limit" and value not in {str(n) for n in range(1, 11)}:
+        return await message.answer("Введите целое число от 1 до 10.")
     if key in BOOLEAN_SETTING_KEYS:
         low = value.lower()
         if low in {"вкл", "включить", "да", "yes", "true", "on"}:
@@ -8923,7 +9315,9 @@ async def cb_admin_tgrass(callback: CallbackQuery) -> None:
     lines = [
         "<b>ОП / VIEWS</b>",
         "",
-        f"Текущий режим ОП: <b>{h(provider.upper())}</b>",
+        f"Автодобор ОП — {'включён' if await SETTINGS.enabled('op_rotation', True) else 'выключен'} · до {await rotation_limit()} заданий",
+        f"Trafix — {'ключ задан' if os.getenv('TRAFIX_BOT_KEY', '').strip() else 'нет ключа'}",
+        f"Буст и ручной режим — <b>{h(provider.upper())}</b>",
         f"Fallback: <code>{h(fallback or 'выключен')}</code>",
         "",
         "<b>Tgrass ОП / задания</b>",

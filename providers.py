@@ -43,6 +43,8 @@ def url(v):
 
 
 def issued(p, d, boost):
+    if p == "trafix" and not boost:
+        return trafix_links(d)
     if not clean(d):
         return {}
     if p == "botohub":
@@ -130,6 +132,10 @@ def valid_result(data, links):
 
 
 def confirmed(p, boost, offer, links, d):
+    if p == "rotation" and not boost:
+        return rotation_confirmed(offer, links, d)
+    if p == "trafix" and not boost:
+        return links == list(trafix_links(offer)) and trafix_ok(offer, d)
     expected = issued(p, offer, boost)
     if not links or list(expected) != links or not clean(d):
         return False
@@ -169,3 +175,98 @@ def confirmed(p, boost, offer, links, d):
     return seen == {i[urlkey]: i.get(idkey) for i in original} and all(
         seen.get(k) == v for k, v in expected.items()
     )
+
+
+def trafix_links(data):
+    if (
+        not clean(data)
+        or data.get("ok", True) is not True
+        or data.get("status") != "pending"
+        or not isinstance(data.get("session_id"), str)
+        or not data["session_id"]
+        or type(data.get("expires_in")) != int
+        or data["expires_in"] <= 0
+        or not isinstance(data.get("sponsors"), list)
+    ):
+        return {}
+    links = {}
+    for item in data["sponsors"]:
+        if not clean(item) or type(item.get("completed")) != bool:
+            return {}
+        if item["completed"]:
+            continue
+        link, key = item.get("link"), item.get("offer_id")
+        if (
+            not url(link)
+            or not isinstance(key, str)
+            or not key
+            or key in links.values()
+            or link in links
+        ):
+            return {}
+        links[link] = key
+    return links
+
+
+def trafix_ok(offer, check):
+    links = trafix_links(offer)
+    if (
+        not links
+        or not clean(check)
+        or check.get("ok", True) is not True
+        or check.get("status") != "completed"
+        or check.get("all_completed") is not True
+    ):
+        return False
+    rows = check.get("results")
+    if not isinstance(rows, list) or not all(
+        clean(x) and isinstance(x.get("offer_id"), str) for x in rows
+    ):
+        return False
+    by_id = {x["offer_id"]: x for x in rows}
+    return len(rows) == len(by_id) and all(
+        key in by_id
+        and by_id[key].get("completed") is True
+        and by_id[key].get("credit_status") in ("paid", "not_payable", "already_paid")
+        for key in links.values()
+    )
+
+
+def rotation_keys(batch):
+    keys = []
+    for part in batch["parts"]:
+        name = part["name"]
+        for link, key in issued(name, part["offer"], False).items():
+            keys.append(link)
+            if key is not None:
+                keys.append(f"{name}:{key}")
+    return keys
+
+
+def rotation_confirmed(batch, links, checks):
+    parts = batch["parts"]
+    if not parts or len(parts) != len(checks) or not links:
+        return False
+    expected = []
+    payable = False
+    for part, check in zip(parts, checks):
+        name, offer = part["name"], part["offer"]
+        if name not in (*NAMES, "trafix"):
+            return False
+        group = list(issued(name, offer, False))
+        if not confirmed(name, False, offer, group, check):
+            return False
+        expected.extend(group)
+        if name != "trafix":
+            payable = True
+        else:
+            ids = {
+                x["offer_id"]
+                for x in offer["sponsors"]
+                if not x["completed"] and x["type"] != "register"
+            }
+            payable |= any(
+                x["offer_id"] in ids and x["credit_status"] == "paid"
+                for x in check["results"]
+            )
+    return payable and links == expected and len(set(expected)) == len(expected)

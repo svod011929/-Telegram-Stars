@@ -123,13 +123,22 @@ def collect():
         "Почта для Let's Encrypt",
         r"[A-Za-z0-9][A-Za-z0-9._+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}",
     )
-    print("\n  4/5   Рекламные сервисы · 1 PiarFlow   2 Tgrass   3 BotoHub")
-    primary = SERVICES[ask("Основной сервис", "[123]", default="1")]
-    providers = {primary: ask("API-токен " + primary, secret=True)}
+    print(
+        "\n  4/5   ОП · сначала PiarFlow, затем автоматический добор. Буст · 1 PiarFlow   2 Tgrass   3 BotoHub   4 только Trafix (без буста)"
+    )
+    choice = ask("Сервис для буста", "[1234]", default="1")
+    primary = SERVICES.get(choice, "")
+    providers = {primary: ask("API-токен " + primary, secret=True)} if primary else {}
+    trafix = ask("Ключ бота Trafix", secret=True) if not primary else ""
     others = {k: v for k, v in SERVICES.items() if v != primary}
     for key, value in others.items():
         if ask("Подключить " + value + "? 1 да, 0 нет", "[01]", default="0") == "1":
             providers[value] = ask("API-токен " + value, secret=True)
+    if (
+        not trafix
+        and ask("Подключить Trafix для ОП? 1 да, 0 нет", "[01]", default="0") == "1"
+    ):
+        trafix = ask("Ключ бота Trafix", secret=True)
     backup = ""
     if len(providers) > 1:
         choices = {k: v for k, v in others.items() if v in providers}
@@ -165,7 +174,8 @@ def collect():
         USE_TURNSTILE="0",
         DELETE_WEBHOOK_ON_STARTUP="0",
         PAYOUT_CHANNEL_REQUIRED="0",
-        OP_PROVIDER=primary,
+        TRAFIX_BOT_KEY=trafix,
+        OP_PROVIDER=primary or "piarflow",
         OP_FALLBACK_PROVIDER=backup,
         **{p.upper() + "_TOKEN": providers.get(p, "") for p in SERVICES.values()},
     )
